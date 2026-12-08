@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { User } from 'firebase/auth';
 import {
   MapPin,
   Phone,
@@ -13,7 +14,11 @@ import {
   Utensils,
   ExternalLink,
   MessageSquareWarning,
-  Tablet,
+  ShieldCheck,
+  LogIn,
+  LogOut,
+  User as UserIcon,
+  LayoutGrid,
 } from 'lucide-react';
 import {
   CartEntry,
@@ -36,7 +41,14 @@ import { IntroVideoModal } from '@/src/components/IntroVideoModal';
 import { AdminDashboard } from '@/src/components/AdminDashboard';
 import { CustomerOrderTracker } from '@/src/components/CustomerOrderTracker';
 import { ManagementModal } from '@/src/components/ManagementModal';
+import { DatenschutzModal } from '@/src/components/DatenschutzModal';
 import { prefetchKitchenPublicKey } from '@/src/services/kairosFirebase';
+import {
+  StaffRole,
+  signInWithGoogleAccount,
+  signOutAccount,
+  subscribeAuthSession,
+} from '@/src/services/kairosAuth';
 
 function makeCartKey(dishId: string, variant?: DishVariant): string {
   return variant ? `${dishId}__${variant.id}` : dishId;
@@ -145,11 +157,17 @@ export default function App() {
   const [selectedVariants, setSelectedVariants] = useState<Record<string, string>>({});
   const [showIntroVideo, setShowIntroVideo] = useState(true);
   const [isManagementOpen, setIsManagementOpen] = useState(false);
-  const [isAdminView, setIsAdminView] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    const params = new URLSearchParams(window.location.search);
-    return params.get('admin') === '1' || window.location.hash === '#admin';
-  });
+  const [isDatenschutzOpen, setIsDatenschutzOpen] = useState(false);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSession, setAuthSession] = useState<{
+    ready: boolean;
+    user: User | null;
+    role: StaffRole;
+  }>({ ready: false, user: null, role: 'guest' });
+  const autoOpenedStaffUidRef = useRef<string | null>(null);
+  const [isAdminView, setIsAdminView] = useState(false);
   const [activeOrderId, setActiveOrderId] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     return localStorage.getItem('kairos_active_order_id');
@@ -159,6 +177,22 @@ export default function App() {
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
   }, [lang]);
+
+  useEffect(() => {
+    return subscribeAuthSession((next) => {
+      setAuthSession(next);
+      if (next.user && (next.role === 'owner' || next.role === 'supervisor')) {
+        setIsAuthModalOpen(false);
+        if (autoOpenedStaffUidRef.current !== next.user.uid) {
+          autoOpenedStaffUidRef.current = next.user.uid;
+          setIsAdminView(true);
+        }
+      } else {
+        autoOpenedStaffUidRef.current = null;
+        setIsAdminView(false);
+      }
+    });
+  }, []);
 
   const getSelectedVariant = (dish: KairosDish): DishVariant | undefined => {
     if (!dish.variants || dish.variants.length === 0) return undefined;
@@ -242,31 +276,41 @@ export default function App() {
       : `Hallo Kairos Grill Team, ich möchte gerne ein Catering / eine Partyplatte anfragen.`
   );
 
-  const openAdminTablet = () => {
-    if (typeof window !== 'undefined') {
-      window.location.href = '/admin.html';
-      return;
+  const handleGoogleLogin = async () => {
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      await signInWithGoogleAccount({ allowRedirectFallback: true });
+      setIsAuthModalOpen(false);
+    } catch {
+      setAuthError(
+        lang === 'ar'
+          ? 'تعذر إكمال تسجيل الدخول حالياً. تأكد من السماح بالنوافذ المنبثقة ثم حاول مرة أخرى.'
+          : 'Anmeldung fehlgeschlagen. Bitte Pop-ups erlauben und erneut versuchen.'
+      );
+    } finally {
+      setAuthBusy(false);
     }
-    setIsAdminView(true);
   };
 
-  const exitAdminTablet = () => {
-    setIsAdminView(false);
-    if (typeof window !== 'undefined') {
-      const url = new URL(window.location.href);
-      url.searchParams.delete('admin');
-      if (url.hash === '#admin') url.hash = '';
-      window.history.replaceState({}, '', url.toString());
+  const handleSignOut = async () => {
+    setAuthBusy(true);
+    try {
+      await signOutAccount();
+    } finally {
+      setAuthBusy(false);
     }
   };
 
-  if (isAdminView) {
+  const isStaff = authSession.role === 'owner' || authSession.role === 'supervisor';
+
+  if (isAdminView && isStaff) {
     return (
       <>
         <AdminDashboard
           lang={lang}
           onChangeLang={setLang}
-          onExitAdmin={exitAdminTablet}
+          onExitAdmin={() => setIsAdminView(false)}
         />
         <OfflineIndicator lang={lang} />
       </>
@@ -318,7 +362,7 @@ export default function App() {
               onClick={() => setIsManagementOpen(true)}
               className="hover:text-[#FF8000] transition-colors whitespace-nowrap shrink-0"
             >
-              {lang === 'ar' ? 'الإدارة والشكاوي' : 'Beschwerden'}
+              {lang === 'ar' ? 'الشكاوي والملاحظات' : 'Beschwerden'}
             </button>
             <a
               href="#contact"
@@ -386,34 +430,78 @@ export default function App() {
                   className="inline-flex items-center gap-1.5 font-semibold text-[#F4F5F6] hover:text-[#FF8000] transition-colors"
                 >
                   <MessageSquareWarning className="w-3.5 h-3.5 text-[#FF8000] shrink-0" />
-                  <span>{lang === 'ar' ? 'الإدارة والشكاوي' : 'Verwaltung & Beschwerden'}</span>
+                  <span>{lang === 'ar' ? 'الشكاوي والملاحظات' : 'Beschwerden'}</span>
                 </button>
               </div>
 
-              {/* Language Switcher */}
-              <div className="flex items-center gap-1 p-1 bg-[#1C2024] rounded-[12px] border border-[#262B31]">
-                <button
-                  type="button"
-                  onClick={() => setLang('de')}
-                  className={`px-3 py-1.5 rounded-[10px] text-[12px] font-bold transition-colors ${
-                    lang === 'de'
-                      ? 'bg-[#FF8000] text-white shadow-xs'
-                      : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
-                  }`}
-                >
-                  Deutsch
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLang('ar')}
-                  className={`px-3 py-1.5 rounded-[10px] text-[12px] font-bold transition-colors ${
-                    lang === 'ar'
-                      ? 'bg-[#FF8000] text-white shadow-xs'
-                      : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
-                  }`}
-                >
-                  العربية
-                </button>
+              {/* Optional Account Sign-In + Language Switcher */}
+              <div className="flex flex-wrap items-center gap-2">
+                {isStaff && (
+                  <button
+                    type="button"
+                    onClick={() => setIsAdminView(true)}
+                    className="h-9 px-3 rounded-[10px] bg-[#FF8000]/15 hover:bg-[#FF8000]/25 border border-[#FF8000]/40 text-[#FF8000] text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
+                    <span>{lang === 'ar' ? 'لانشر الإدارة' : 'Admin-Launcher'}</span>
+                  </button>
+                )}
+
+                {authSession.user ? (
+                  <div className="flex items-center gap-1.5 bg-[#1C2024] border border-[#262B31] rounded-[12px] ps-2.5 pe-1 py-1">
+                    <UserIcon className="w-3.5 h-3.5 text-[#FF8000] shrink-0" />
+                    <span className="text-[12px] font-semibold text-[#F4F5F6] max-w-[140px] truncate">
+                      {authSession.user.displayName || authSession.user.email}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleSignOut()}
+                      disabled={authBusy}
+                      aria-label={lang === 'ar' ? 'تسجيل الخروج' : 'Abmelden'}
+                      className="px-2 py-1 rounded-[8px] text-[11px] font-bold text-[#A3ACB3] hover:text-[#F4F5F6] hover:bg-[#23282D] inline-flex items-center gap-1 transition-colors"
+                    >
+                      <LogOut className="w-3 h-3" />
+                      <span>{lang === 'ar' ? 'خروج' : 'Abmelden'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthError(null);
+                      setIsAuthModalOpen(true);
+                    }}
+                    className="h-9 px-3 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[12px] font-bold text-[#F4F5F6] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <LogIn className="w-3.5 h-3.5 text-[#FF8000]" />
+                    <span>{lang === 'ar' ? 'تسجيل الدخول' : 'Anmelden'}</span>
+                  </button>
+                )}
+
+                <div className="flex items-center gap-1 p-1 bg-[#1C2024] rounded-[12px] border border-[#262B31]">
+                  <button
+                    type="button"
+                    onClick={() => setLang('de')}
+                    className={`px-3 py-1.5 rounded-[10px] text-[12px] font-bold transition-colors ${
+                      lang === 'de'
+                        ? 'bg-[#FF8000] text-white shadow-xs'
+                        : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
+                    }`}
+                  >
+                    Deutsch
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLang('ar')}
+                    className={`px-3 py-1.5 rounded-[10px] text-[12px] font-bold transition-colors ${
+                      lang === 'ar'
+                        ? 'bg-[#FF8000] text-white shadow-xs'
+                        : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
+                    }`}
+                  >
+                    العربية
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -878,7 +966,7 @@ export default function App() {
                 >
                   <MessageSquareWarning className="w-4 h-4 text-[#FF8000]" />
                   <span>
-                    {lang === 'ar' ? 'الإدارة والشكاوي' : 'Verwaltung & Beschwerden'}
+                    {lang === 'ar' ? 'الشكاوي والملاحظات' : 'Beschwerden & Feedback'}
                   </span>
                 </button>
                 <a
@@ -921,18 +1009,7 @@ export default function App() {
             >
               <MessageSquareWarning className="w-3.5 h-3.5 text-[#FF8000]" />
               <span>
-                {lang === 'ar' ? 'الإدارة والشكاوي' : 'Verwaltung & Beschwerden'}
-              </span>
-            </button>
-            <span aria-hidden="true">·</span>
-            <button
-              type="button"
-              onClick={openAdminTablet}
-              className="inline-flex items-center gap-1.5 font-semibold text-[#F4F5F6] hover:text-[#FF8000] transition-colors"
-            >
-              <Tablet className="w-3.5 h-3.5 text-[#FF8000]" />
-              <span>
-                {lang === 'ar' ? 'تابلت استقبال الطلبات (برقم سري)' : 'Bestell-Tablet (Admin)'}
+                {lang === 'ar' ? 'الشكاوي والملاحظات' : 'Beschwerden & Feedback'}
               </span>
             </button>
             <span aria-hidden="true">·</span>
@@ -947,6 +1024,17 @@ export default function App() {
               </span>
               <ExternalLink className="w-3 h-3" />
             </a>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => setIsDatenschutzOpen(true)}
+              className="inline-flex items-center gap-1.5 font-semibold text-[#F4F5F6] hover:text-[#FF8000] transition-colors whitespace-nowrap"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-[#FF8000]" />
+              <span>
+                {lang === 'ar' ? 'سياسة الخصوصية (Datenschutz)' : 'Datenschutz'}
+              </span>
+            </button>
             <span aria-hidden="true">·</span>
             <p className="tabular-nums">
               Telefon & WhatsApp: {KAIROS_INFO.phoneDisplay}
@@ -985,6 +1073,8 @@ export default function App() {
           localStorage.setItem('kairos_active_order_id', orderId);
           setActiveOrderId(orderId);
         }}
+        onOpenDatenschutz={() => setIsDatenschutzOpen(true)}
+        defaultCustomerName={authSession.user?.displayName || ''}
         lang={lang}
       />
 
@@ -992,8 +1082,87 @@ export default function App() {
         isOpen={isManagementOpen}
         onClose={() => setIsManagementOpen(false)}
         lang={lang}
-        onOpenAdminDashboard={openAdminTablet}
+        defaultCustomerName={authSession.user?.displayName || ''}
       />
+
+      <DatenschutzModal
+        isOpen={isDatenschutzOpen}
+        onClose={() => setIsDatenschutzOpen(false)}
+      />
+
+      {/* Optional Account Sign-In Modal */}
+      {isAuthModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lang === 'ar' ? 'تسجيل الدخول' : 'Anmelden'}
+        >
+          <div className="w-full max-w-sm bg-[#14171A] border border-[#262B31] rounded-[16px] shadow-2xl overflow-hidden text-[#F4F5F6]">
+            <div className="px-5 py-4 border-b border-[#262B31] flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-[12px] bg-[#FF8000]/15 text-[#FF8000] flex items-center justify-center">
+                  <LogIn className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="font-display text-[16px] font-bold">
+                    {lang === 'ar' ? 'تسجيل الدخول (اختياري)' : 'Anmelden (Optional)'}
+                  </h2>
+                  <p className="text-[11px] text-[#A3ACB3]">Kairos Grill Rostock</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsAuthModalOpen(false)}
+                aria-label="Close"
+                className="w-9 h-9 rounded-[10px] text-[#A3ACB3] hover:text-[#F4F5F6] hover:bg-[#1C2024] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-[13px] text-[#A3ACB3] leading-relaxed">
+                {lang === 'ar'
+                  ? 'يمكنك التصفح والطلب مباشرة كزائر دون تسجيل، أو تسجيل الدخول بحساب Google لحفظ اسمك عند الطلب.'
+                  : 'Sie können auch ohne Konto als Gast bestellen oder sich optional mit Google anmelden.'}
+              </p>
+
+              {authError && (
+                <div className="p-3 rounded-[10px] bg-red-500/15 border border-red-500/35 text-[12px] text-red-300 font-semibold">
+                  {authError}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleGoogleLogin()}
+                disabled={authBusy}
+                className="w-full h-12 px-4 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[14px] flex items-center justify-center gap-2 shadow-[0_6px_18px_rgba(255,128,0,0.28)] transition-colors"
+              >
+                <LogIn className="w-4 h-4" />
+                <span>
+                  {authBusy
+                    ? lang === 'ar'
+                      ? 'جاري تسجيل الدخول...'
+                      : 'Anmeldung läuft...'
+                    : lang === 'ar'
+                      ? 'تسجيل الدخول بحساب Google'
+                      : 'Mit Google anmelden'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsAuthModalOpen(false)}
+                className="w-full h-10 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[12px] font-bold text-[#A3ACB3] hover:text-[#F4F5F6] transition-colors"
+              >
+                {lang === 'ar' ? 'المتابعة كزائر' : 'Als Gast fortfahren'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <IntroVideoModal
         isOpen={showIntroVideo}

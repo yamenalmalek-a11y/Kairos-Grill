@@ -372,6 +372,66 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "Supervisor": {
+      "title": "Supervisor",
+      "description": "Authorized restaurant staff/supervisor account invited by the Owner email to access the Admin Launcher, live orders, and customer complaints.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Lowercase Google email address of the supervisor."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Friendly label for the supervisor (e.g. cashier or shift lead)."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["supervisor"],
+          "description": "Fixed staff role identifier."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether this supervisor currently has active access."
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "description": "Firebase UID of the Owner who added this supervisor."
+        },
+        "addedByEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Email of the Owner who added this supervisor."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "email",
+        "displayName",
+        "role",
+        "active",
+        "addedByUid",
+        "addedByEmail",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -383,6 +443,10 @@
       "schema": { "$ref": "#/entities/AdminProof" },
       "description": "Write-only authorization proofs checked by SHA-256 digest in Firestore Rules."
     },
+    "/supervisors/{supervisorId}": {
+      "schema": { "$ref": "#/entities/Supervisor" },
+      "description": "Owner-managed whitelist of supervisor email accounts (doc ID = sup_ + sha256_base64url(lowercase_email))."
+    },
     "/orders/{orderId}": {
       "schema": { "$ref": "#/entities/Order" },
       "description": "Live customer orders delivered directly to the restaurant tablet."
@@ -393,7 +457,7 @@
     },
     "/complaints/{complaintId}": {
       "schema": { "$ref": "#/entities/Complaint" },
-      "description": "Customer complaints submitted from the Management & Complaints modal."
+      "description": "Customer complaints submitted from the Feedback & Complaints modal."
     }
   }
 }

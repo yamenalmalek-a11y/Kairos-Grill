@@ -17,8 +17,72 @@ service cloud.firestore {
       return id is string && id.size() >= 3 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isSignedIn() {
+      return request.auth != null &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email is string;
+    }
+
+    function isOwner() {
+      return isSignedIn() &&
+        request.auth.token.email.lower() == 'yamenalmalek@gmail.com';
+    }
+
+    function supervisorDocIdForAuth() {
+      return 'sup_' + hashing.sha256(request.auth.token.email.lower()).toBase64().replace('=+$', '');
+    }
+
+    function isSupervisor() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/supervisors/$(supervisorDocIdForAuth())) &&
+        get(/databases/$(database)/documents/supervisors/$(supervisorDocIdForAuth())).data.active == true;
+    }
+
+    function isStaff() {
+      return isOwner() || isSupervisor();
+    }
+
     function isValidOrderStatus(status) {
       return status in ['pending', 'accepted', 'preparing', 'delivering', 'completed', 'cancelled'];
+    }
+
+    function isValidSupervisor(data) {
+      return data.keys().hasAll([
+          'email',
+          'displayName',
+          'role',
+          'active',
+          'addedByUid',
+          'addedByEmail',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'email',
+          'displayName',
+          'role',
+          'active',
+          'addedByUid',
+          'addedByEmail',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 160 &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 80 &&
+        data.role == 'supervisor' &&
+        data.active is bool &&
+        data.addedByUid is string &&
+        data.addedByUid.size() >= 3 &&
+        data.addedByUid.size() <= 128 &&
+        data.addedByEmail is string &&
+        data.addedByEmail.size() >= 3 &&
+        data.addedByEmail.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
     }
 
     function isValidVault(data) {
@@ -278,15 +342,44 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    match /supervisors/{supervisorId} {
+      allow get: if isSignedIn() &&
+        isValidId(supervisorId) &&
+        supervisorId.size() >= 20 &&
+        (isOwner() || supervisorId == supervisorDocIdForAuth());
+      allow list: if isOwner() && resource.data.role == 'supervisor';
+      allow create: if isOwner() &&
+        isValidId(supervisorId) &&
+        supervisorId.size() >= 20 &&
+        isValidSupervisor(incoming()) &&
+        incoming().addedByUid == request.auth.uid &&
+        incoming().addedByEmail == request.auth.token.email.lower() &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner() &&
+        isValidId(supervisorId) &&
+        supervisorId.size() >= 20 &&
+        isValidSupervisor(incoming()) &&
+        incoming().email == existing().email &&
+        incoming().addedByUid == existing().addedByUid &&
+        incoming().addedByEmail == existing().addedByEmail &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'active', 'updatedAt']);
+      allow delete: if isOwner() && isValidId(supervisorId) && supervisorId.size() >= 20;
+    }
+
     match /kitchenVault/{vaultId} {
       allow get: if vaultId == 'rostock';
       allow list: if false;
-      allow create: if vaultId == 'rostock' &&
+      allow create: if isOwner() &&
+        vaultId == 'rostock' &&
         isValidVault(incoming()) &&
         incoming().lastActionId == 'init' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if vaultId == 'rostock' &&
+      allow update: if isOwner() &&
+        vaultId == 'rostock' &&
         isValidVault(incoming()) &&
         incoming().publicKeyJwk == existing().publicKeyJwk &&
         incoming().adminSecretHash == existing().adminSecretHash &&
@@ -306,20 +399,24 @@ service cloud.firestore {
 
     match /adminProofs/{proofId} {
       allow get, list: if false;
-      allow create: if isValidId(proofId) &&
+      allow create: if isSignedIn() &&
+        isValidId(proofId) &&
         proofId.size() >= 20 &&
         isValidAdminProof(incoming()) &&
         incoming().createdAt == request.time &&
+        isStaff() &&
         exists(/databases/$(database)/documents/kitchenVault/rostock) &&
         matchesAdminSecret(incoming().adminSecret);
       allow update, delete: if false;
     }
 
     match /orders/{orderId} {
-      allow get: if isValidId(orderId) &&
+      allow get: if isSignedIn() &&
+        isValidId(orderId) &&
         orderId.size() >= 20 &&
-        existing().shopId == 'kairos_rostock';
-      allow list: if resource.data.shopId == 'kairos_rostock';
+        existing().shopId == 'kairos_rostock' &&
+        isStaff();
+      allow list: if isStaff() && resource.data.shopId == 'kairos_rostock';
       allow create: if isValidId(orderId) &&
         orderId.size() >= 20 &&
         isValidOrder(incoming()) &&
@@ -328,20 +425,24 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         existsAfter(/databases/$(database)/documents/orderTracking/$(orderId));
-      allow update: if isValidId(orderId) &&
+      allow update: if isSignedIn() &&
+        isValidId(orderId) &&
         isValidOrder(incoming()) &&
         incoming().shopId == existing().shopId &&
         incoming().orderNumber == existing().orderNumber &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'lastActionId', 'updatedAt']) &&
+        isStaff() &&
         hasValidAdminProof(incoming().lastActionId, 'order', orderId, incoming().status);
-      allow delete: if isValidId(orderId) &&
+      allow delete: if isSignedIn() &&
+        isValidId(orderId) &&
         orderId.size() >= 20 &&
         existing().shopId == 'kairos_rostock' &&
         existing().status in ['completed', 'cancelled'] &&
         isValidId(existing().lastActionId) &&
         existing().lastActionId.size() >= 20 &&
+        isStaff() &&
         exists(/databases/$(database)/documents/adminProofs/$(existing().lastActionId)) &&
         get(/databases/$(database)/documents/adminProofs/$(existing().lastActionId)).data.targetType == 'order' &&
         get(/databases/$(database)/documents/adminProofs/$(existing().lastActionId)).data.targetId == orderId &&
@@ -358,7 +459,8 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         existsAfter(/databases/$(database)/documents/orders/$(orderId));
-      allow update: if isValidId(orderId) &&
+      allow update: if isSignedIn() &&
+        isValidId(orderId) &&
         isValidOrderTracking(incoming()) &&
         incoming().orderNumber == existing().orderNumber &&
         incoming().createdAt == existing().createdAt &&
@@ -369,15 +471,18 @@ service cloud.firestore {
           'statusMessageDe',
           'updatedAt'
         ]) &&
+        isStaff() &&
         getAfter(/databases/$(database)/documents/orders/$(orderId)).data.status == incoming().status;
       allow delete: if false;
     }
 
     match /complaints/{complaintId} {
-      allow get: if isValidId(complaintId) &&
+      allow get: if isSignedIn() &&
+        isValidId(complaintId) &&
         complaintId.size() >= 20 &&
-        existing().shopId == 'kairos_rostock';
-      allow list: if resource.data.shopId == 'kairos_rostock';
+        existing().shopId == 'kairos_rostock' &&
+        isStaff();
+      allow list: if isStaff() && resource.data.shopId == 'kairos_rostock';
       allow create: if isValidId(complaintId) &&
         complaintId.size() >= 20 &&
         isValidComplaint(incoming()) &&
@@ -386,13 +491,15 @@ service cloud.firestore {
         incoming().lastActionId == 'created' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(complaintId) &&
+      allow update: if isSignedIn() &&
+        isValidId(complaintId) &&
         isValidComplaint(incoming()) &&
         incoming().shopId == existing().shopId &&
         incoming().complaintNumber == existing().complaintNumber &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'lastActionId', 'updatedAt']) &&
+        isStaff() &&
         hasValidAdminProof(incoming().lastActionId, 'complaint', complaintId, incoming().status);
       allow delete: if false;
     }

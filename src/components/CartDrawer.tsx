@@ -37,6 +37,8 @@ interface CartDrawerProps {
   onUpdateQty: (entryKey: string, delta: number) => void;
   onClearCart: () => void;
   onOrderCreated: (orderId: string) => void;
+  onOpenDatenschutz?: () => void;
+  defaultCustomerName?: string;
   lang: 'ar' | 'de';
 }
 
@@ -78,6 +80,8 @@ export function CartDrawer({
   onUpdateQty,
   onClearCart,
   onOrderCreated,
+  onOpenDatenschutz,
+  defaultCustomerName = '',
   lang,
 }: CartDrawerProps) {
   const paymentLink = KAIROS_INFO.defaultPaymentLink;
@@ -124,6 +128,11 @@ export function CartDrawer({
       watchTimerRef.current = null;
     }
   };
+
+  useEffect(() => {
+    if (!defaultCustomerName) return;
+    setCustomerName((prev) => (prev.trim() ? prev : defaultCustomerName));
+  }, [defaultCustomerName]);
 
   useEffect(() => {
     if (isOpen && cart.length > 0) {
@@ -1200,6 +1209,20 @@ export function CartDrawer({
                       : `Bestellung absenden (${formatEuro(totals.total)})`}
                 </span>
               </button>
+
+              {onOpenDatenschutz && (
+                <p className="text-center text-[11px] text-[#A3ACB3] pt-0.5">
+                  {lang === 'ar' ? 'تخضع معالجة البيانات لـ ' : 'Es gelten unsere Hinweise zum '}
+                  <button
+                    type="button"
+                    onClick={onOpenDatenschutz}
+                    className="font-semibold text-[#F4F5F6] hover:text-[#FF8000] underline underline-offset-2 transition-colors"
+                  >
+                    {lang === 'ar' ? 'سياسة الخصوصية (Datenschutz)' : 'Datenschutz (DSGVO)'}
+                  </button>
+                  .
+                </p>
+              )}
             </div>
           </form>
         )}

@@ -1,8 +1,8 @@
 {
   "id": "/admin.html",
-  "name": "Kairos Grill — Bestell-Terminal",
-  "short_name": "Kairos Grill",
-  "description": "Bestell-Empfang & 58mm Bon-Druck für Kairos Grill Rostock.",
+  "name": "Kairos Admin — Launcher & Bestellungen",
+  "short_name": "Kairos Admin",
+  "description": "Admin-Launcher, Bestell-Empfang & 58mm Bon-Druck für Kairos Grill Rostock.",
   "start_url": "/admin.html",
   "scope": "/admin.html",
   "display": "standalone",

@@ -1,10 +1,8 @@
 import { FormEvent, useState } from 'react';
 import {
   CheckCircle2,
-  Lock,
   MessageSquareWarning,
   Send,
-  Tablet,
   X,
 } from 'lucide-react';
 import { ComplaintCategory, createComplaint } from '@/src/services/kairosFirebase';
@@ -13,7 +11,7 @@ interface ManagementModalProps {
   isOpen: boolean;
   onClose: () => void;
   lang: 'ar' | 'de';
-  onOpenAdminDashboard: () => void;
+  defaultCustomerName?: string;
 }
 
 const COMPLAINT_CATEGORIES: { id: ComplaintCategory; ar: string; de: string }[] = [
@@ -28,9 +26,9 @@ export function ManagementModal({
   isOpen,
   onClose,
   lang,
-  onOpenAdminDashboard,
+  defaultCustomerName = '',
 }: ManagementModalProps) {
-  const [customerName, setCustomerName] = useState('');
+  const [customerName, setCustomerName] = useState(defaultCustomerName);
   const [customerPhone, setCustomerPhone] = useState('');
   const [orderNumber, setOrderNumber] = useState('');
   const [category, setCategory] = useState<ComplaintCategory>('food_quality');
@@ -45,7 +43,8 @@ export function ManagementModal({
     e.preventDefault();
     setSubmitError(null);
 
-    if (customerName.trim().length < 1 || message.trim().length < 3) {
+    const activeName = (customerName || defaultCustomerName).trim();
+    if (activeName.length < 1 || message.trim().length < 3) {
       setSubmitError(
         lang === 'ar'
           ? 'يرجى إدخال الاسم وتفاصيل الشكوى (3 أحرف على الأقل).'
@@ -57,14 +56,14 @@ export function ManagementModal({
     setSubmitting(true);
     try {
       const result = await createComplaint({
-        customerName,
+        customerName: activeName,
         customerPhone,
         orderNumber,
         category,
         message,
       });
       setSubmittedNumber(result.complaintNumber);
-      setCustomerName('');
+      setCustomerName(defaultCustomerName);
       setCustomerPhone('');
       setOrderNumber('');
       setMessage('');
@@ -98,12 +97,12 @@ export function ManagementModal({
                 id="management-modal-title"
                 className="font-display text-[17px] font-extrabold text-[#F4F5F6]"
               >
-                {lang === 'ar' ? 'الإدارة والشكاوي' : 'Verwaltung & Beschwerden'}
+                {lang === 'ar' ? 'الشكاوي والملاحظات' : 'Beschwerden & Feedback'}
               </h2>
               <p className="text-[12px] text-[#A3ACB3]">
                 {lang === 'ar'
-                  ? 'صوتك يصل مباشرة إلى إدارة مطعم Kairos Grill'
-                  : 'Direkt an die Geschäftsleitung von Kairos Grill'}
+                  ? 'ملاحظتك تصل مباشرة إلى فريق مطعم Kairos Grill'
+                  : 'Direkt an das Team von Kairos Grill'}
               </p>
             </div>
           </div>
@@ -119,11 +118,10 @@ export function ManagementModal({
         </div>
 
         <div className="p-5 sm:p-6 space-y-5 flex-1 overflow-y-auto">
-          {/* Complaints Section */}
           <section className="space-y-4">
             <div className="flex items-center justify-between gap-2">
               <h3 className="font-display text-[15px] font-bold text-[#F4F5F6]">
-                {lang === 'ar' ? 'قسم الشكاوي والملاحظات' : 'Beschwerde & Feedback einreichen'}
+                {lang === 'ar' ? 'إرسال شكوى أو ملاحظة' : 'Anliegen oder Feedback senden'}
               </h3>
             </div>
 
@@ -133,14 +131,14 @@ export function ManagementModal({
                   <CheckCircle2 className="w-5 h-5 shrink-0" />
                   <span>
                     {lang === 'ar'
-                      ? `تم استلام شكواك بنجاح (#${submittedNumber})`
+                      ? `تم استلام ملاحظتك بنجاح (#${submittedNumber})`
                       : `Vielen Dank! Ihre Meldung (#${submittedNumber}) ist eingegangen.`}
                   </span>
                 </div>
                 <p className="text-[12px] text-[#A3ACB3]">
                   {lang === 'ar'
-                    ? 'ستقوم الإدارة بمراجعة ملاحظتك ومعالجتها في أقرب وقت.'
-                    : 'Unsere Leitung wird sich schnellstmöglich darum kümmern.'}
+                    ? 'سيقوم فريقنا بمراجعة ملاحظتك ومعالجتها في أقرب وقت.'
+                    : 'Unser Team wird sich schnellstmöglich darum kümmern.'}
                 </p>
                 <button
                   type="button"
@@ -161,7 +159,7 @@ export function ManagementModal({
                       type="text"
                       required
                       maxLength={80}
-                      value={customerName}
+                      value={customerName || defaultCustomerName}
                       onChange={(e) => setCustomerName(e.target.value)}
                       placeholder={lang === 'ar' ? 'الاسم الكريم' : 'Ihr Name'}
                       className="w-full h-10 px-3 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
@@ -186,7 +184,7 @@ export function ManagementModal({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[12px] font-bold text-[#F4F5F6] mb-1">
-                      {lang === 'ar' ? 'نوع الشكوى' : 'Kategorie'}
+                      {lang === 'ar' ? 'نوع الملاحظة' : 'Kategorie'}
                     </label>
                     <select
                       value={category}
@@ -229,7 +227,7 @@ export function ManagementModal({
                     onChange={(e) => setMessage(e.target.value)}
                     placeholder={
                       lang === 'ar'
-                        ? 'اكتب تفاصيل شكواك أو ملاحظتك ليتم متابعتها من الإدارة...'
+                        ? 'اكتب تفاصيل شكواك أو ملاحظتك ليتم متابعتها...'
                         : 'Beschreiben Sie Ihr Anliegen...'
                     }
                     className="w-full p-3 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000] resize-none"
@@ -252,35 +250,13 @@ export function ManagementModal({
                         ? 'جاري الإرسال...'
                         : 'Wird gesendet...'
                       : lang === 'ar'
-                        ? 'إرسال الشكوى للإدارة'
-                        : 'An Verwaltung senden'}
+                        ? 'إرسال الملاحظة'
+                        : 'Nachricht senden'}
                   </span>
                 </button>
               </form>
             )}
           </section>
-
-          {/* Direct Entry to PIN-Protected Restaurant Tablet Dashboard */}
-          <div className="pt-4 border-t border-[#262B31]">
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onOpenAdminDashboard();
-              }}
-              className="w-full h-11 px-4 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[13px] font-bold flex items-center justify-between transition-colors"
-            >
-              <span className="inline-flex items-center gap-2">
-                <Tablet className="w-4 h-4 text-[#FF8000]" />
-                <span>
-                  {lang === 'ar'
-                    ? 'دخول تابلت إدارة الطلبات (برقم سري)'
-                    : 'Bestell-Tablet / Admin öffnen (mit PIN)'}
-                </span>
-              </span>
-              <Lock className="w-3.5 h-3.5 text-[#A3ACB3]" />
-            </button>
-          </div>
         </div>
       </div>
     </div>

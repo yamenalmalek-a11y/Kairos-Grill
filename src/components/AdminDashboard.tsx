@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
+import { User } from 'firebase/auth';
 import {
   ArrowLeft,
   Bell,
@@ -8,24 +9,43 @@ import {
   Download,
   ExternalLink,
   KeyRound,
+  LayoutGrid,
   Lock,
+  LogIn,
   LogOut,
   MapPin,
   MessageCircle,
   MessageSquareWarning,
+  PauseCircle,
   Phone,
+  PlayCircle,
   Printer,
   RefreshCw,
+  Settings,
   ShieldCheck,
   Smartphone,
+  Store,
   Trash2,
   Truck,
+  UserPlus,
+  Users,
   X,
   XCircle,
 } from 'lucide-react';
 import { wakeFirestoreConnection } from '@/src/firebase';
 import { KAIROS_ASSETS, formatEuro } from '@/src/data/kairosData';
 import { usePWAInstall } from '@/src/hooks/usePWAInstall';
+import {
+  StaffRole,
+  SupervisorRecord,
+  addSupervisor,
+  removeSupervisor,
+  signInWithGoogleAccount,
+  signOutAccount,
+  subscribeAuthSession,
+  subscribeSupervisors,
+  toggleSupervisorActive,
+} from '@/src/services/kairosAuth';
 import {
   ComplaintCategory,
   ComplaintRecord,
@@ -62,6 +82,8 @@ interface AdminDashboardProps {
   onChangeLang: (lang: 'ar' | 'de') => void;
   onExitAdmin: () => void;
 }
+
+type LauncherSection = 'launcher' | 'orders' | 'complaints' | 'supervisors' | 'settings';
 
 const STORAGE_KEY = 'kairos_tablet_creds_v1';
 
@@ -150,6 +172,14 @@ export function AdminDashboard({
   onChangeLang,
   onExitAdmin,
 }: AdminDashboardProps) {
+  const [authState, setAuthState] = useState<{
+    ready: boolean;
+    user: User | null;
+    role: StaffRole;
+  }>({ ready: false, user: null, role: 'guest' });
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [vaultChecking, setVaultChecking] = useState(true);
   const [vaultExists, setVaultExists] = useState(false);
   const [credentials, setCredentials] = useState<UnlockedKitchenCredentials | null>(null);
@@ -160,7 +190,6 @@ export function AdminDashboard({
   const [pinError, setPinError] = useState<string | null>(null);
   const [submittingPin, setSubmittingPin] = useState(false);
 
-  const [showPinRotate, setShowPinRotate] = useState(false);
   const [newPin, setNewPin] = useState('');
   const [newPinConfirm, setNewPinConfirm] = useState('');
   const [pinRotateStatus, setPinRotateStatus] = useState<{
@@ -169,12 +198,13 @@ export function AdminDashboard({
   } | null>(null);
   const [isRotatingPin, setIsRotatingPin] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<'orders' | 'complaints'>('orders');
+  const [activeSection, setActiveSection] = useState<LauncherSection>('launcher');
   const [orderFilter, setOrderFilter] = useState<'all' | OrderStatus>('all');
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [repeatRingPending, setRepeatRingPending] = useState(true);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [complaints, setComplaints] = useState<ComplaintRecord[]>([]);
+  const [supervisors, setSupervisors] = useState<SupervisorRecord[]>([]);
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
   const [updatingComplaintId, setUpdatingComplaintId] = useState<string | null>(null);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
@@ -188,9 +218,25 @@ export function AdminDashboard({
   const [isSyncRefreshing, setIsSyncRefreshing] = useState(false);
   const [audioLocked, setAudioLocked] = useState(false);
 
+  // Supervisor management state (Owner only)
+  const [supEmail, setSupEmail] = useState('');
+  const [supName, setSupName] = useState('');
+  const [supSubmitting, setSupSubmitting] = useState(false);
+  const [supStatus, setSupStatus] = useState<{ text: string; isError: boolean } | null>(null);
+  const [confirmRemoveSupId, setConfirmRemoveSupId] = useState<string | null>(null);
+
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const isStaffAuthorized = authState.role === 'owner' || authState.role === 'supervisor';
+  const isOwner = authState.role === 'owner';
+
+  const isDedicatedLauncherPage =
+    typeof window !== 'undefined' && window.location.pathname.includes('admin.html');
 
   const handleInstallOnDevice = async () => {
+    if (!isDedicatedLauncherPage && typeof window !== 'undefined') {
+      window.location.href = '/admin.html';
+      return;
+    }
     if (isInstallable) {
       const accepted = await install();
       if (accepted) return;
@@ -221,11 +267,33 @@ export function AdminDashboard({
     langRef.current = lang;
   }, [lang]);
 
-  // Restore saved tablet session & check vault status
+  // Subscribe to Firebase Auth state & verify Owner / Supervisor role
   useEffect(() => {
-    let cancelled = false;
+    const unsub = subscribeAuthSession((next) => {
+      setAuthState(next);
+      if (next.role !== 'owner' && next.role !== 'supervisor') {
+        setOrders([]);
+        setComplaints([]);
+        setSupervisors([]);
+        initialOrdersLoadedRef.current = false;
+        seenOrderIdsRef.current.clear();
+      }
+    });
+    return unsub;
+  }, []);
 
-    async function init() {
+  // Restore saved tablet E2EE credentials & check vault status once staff is authenticated
+  useEffect(() => {
+    if (!authState.ready) return;
+    if (!isStaffAuthorized) {
+      setVaultChecking(false);
+      return;
+    }
+
+    let cancelled = false;
+    setVaultChecking(true);
+
+    async function initVault() {
       try {
         const storedRaw =
           localStorage.getItem(STORAGE_KEY) || sessionStorage.getItem(STORAGE_KEY);
@@ -260,15 +328,20 @@ export function AdminDashboard({
       }
     }
 
-    void init();
+    void initVault();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [authState.ready, isStaffAuthorized]);
 
-  // Keep shop tablet screen awake while AdminDashboard is unlocked & re-acquire after sleep
+  // Keep shop handheld/tablet screen awake while unlocked & re-acquire after sleep
   useEffect(() => {
-    if (!credentials || typeof navigator === 'undefined' || !('wakeLock' in navigator)) {
+    if (
+      !isStaffAuthorized ||
+      !credentials ||
+      typeof navigator === 'undefined' ||
+      !('wakeLock' in navigator)
+    ) {
       return;
     }
     let sentinel: { release: () => Promise<void> } | null = null;
@@ -297,11 +370,11 @@ export function AdminDashboard({
         void sentinel.release().catch(() => {});
       }
     };
-  }, [credentials]);
+  }, [isStaffAuthorized, credentials]);
 
   // Auto-unlock browser audio on first tap & auto-reconnect Firestore after sleep/network drop
   useEffect(() => {
-    if (!credentials || typeof window === 'undefined') return;
+    if (!isStaffAuthorized || !credentials || typeof window === 'undefined') return;
 
     setAudioLocked(isTabletAudioLocked());
 
@@ -345,11 +418,11 @@ export function AdminDashboard({
       window.removeEventListener('online', handleOnlineReconnect);
       document.removeEventListener('visibilitychange', handleVisibilityReconnect);
     };
-  }, [credentials]);
+  }, [isStaffAuthorized, credentials]);
 
-  // Real-time Firestore subscriptions once unlocked
+  // Real-time Firestore subscriptions once authenticated & unlocked
   useEffect(() => {
-    if (!credentials) return;
+    if (!isStaffAuthorized || !credentials) return;
     setSyncError(null);
     wakeFirestoreConnection();
 
@@ -368,6 +441,7 @@ export function AdminDashboard({
           );
           incomingOrders.forEach((o) => seenOrderIdsRef.current.add(o.id));
           if (hasBrandNewPending) {
+            setActiveSection('orders');
             if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
               try {
                 navigator.vibrate([350, 120, 350, 120, 450]);
@@ -415,23 +489,88 @@ export function AdminDashboard({
       }
     );
 
+    let unsubSupervisors = () => {};
+    if (isOwner) {
+      unsubSupervisors = subscribeSupervisors(
+        (list) => setSupervisors(list),
+        () => {}
+      );
+    }
+
     return () => {
       unsubOrders();
       unsubComplaints();
+      unsubSupervisors();
     };
-  }, [credentials, syncEpoch]);
+  }, [isStaffAuthorized, isOwner, credentials, syncEpoch]);
 
   // Continuous chime every 8 seconds while any order is unaccepted ('pending')
   const pendingCount = orders.filter((o) => o.status === 'pending').length;
   useEffect(() => {
-    if (!credentials || !soundEnabled || !repeatRingPending || pendingCount === 0) {
+    if (!isStaffAuthorized || !credentials || !soundEnabled || !repeatRingPending || pendingCount === 0) {
       return;
     }
     const timer = window.setInterval(() => {
       playNewOrderBell();
     }, 8000);
     return () => window.clearInterval(timer);
-  }, [credentials, soundEnabled, repeatRingPending, pendingCount]);
+  }, [isStaffAuthorized, credentials, soundEnabled, repeatRingPending, pendingCount]);
+
+  const handleGoogleAdminLogin = async () => {
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      await signInWithGoogleAccount({ allowRedirectFallback: isDedicatedLauncherPage });
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: string }).code)
+          : '';
+      if (code === 'auth/popup-closed-by-user') {
+        setAuthError(
+          lang === 'ar' ? 'تم إلغاء نافذة تسجيل الدخول.' : 'Anmeldefenster wurde geschlossen.'
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError(
+          lang === 'ar'
+            ? 'المتصفح منع النافذة المنبثقة. اسمح بالنوافذ المنبثقة أو افتح رابط /admin.html في Chrome.'
+            : 'Pop-up wurde blockiert. Bitte Pop-ups erlauben oder /admin.html in Chrome öffnen.'
+        );
+      } else {
+        setAuthError(
+          lang === 'ar'
+            ? 'تعذر تسجيل الدخول الآن. تأكد من الاتصال بالإنترنت وحاول مجدداً.'
+            : 'Anmeldung fehlgeschlagen. Bitte Internetverbindung prüfen und erneut versuchen.'
+        );
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSwitchGoogleAccount = async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signOutAccount();
+      await signInWithGoogleAccount({ allowRedirectFallback: isDedicatedLauncherPage });
+    } catch {
+      setAuthError(
+        lang === 'ar' ? 'تعذر تبديل الحساب حالياً.' : 'Kontowechsel fehlgeschlagen.'
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleFullSignOut = async () => {
+    localStorage.removeItem(STORAGE_KEY);
+    sessionStorage.removeItem(STORAGE_KEY);
+    setCredentials(null);
+    initialOrdersLoadedRef.current = false;
+    seenOrderIdsRef.current.clear();
+    await signOutAccount();
+  };
 
   const persistCredentials = (creds: UnlockedKitchenCredentials, persistLongTerm: boolean) => {
     const serialized = JSON.stringify({
@@ -498,8 +637,8 @@ export function AdminDashboard({
             ? 'الرقم السري غير صحيح، حاول مرة أخرى.'
             : 'Falsche Admin-PIN. Bitte erneut versuchen.'
           : lang === 'ar'
-            ? 'تعذر حفظ الرقم السري الآن، تحقق من الاتصال بالإنترنت.'
-            : 'Einrichtung fehlgeschlagen. Bitte Internetverbindung prüfen.'
+            ? 'تعذر حفظ الرقم السري الآن، تحقق من الصلاحية أو الاتصال بالإنترنت.'
+            : 'Einrichtung fehlgeschlagen. Bitte Berechtigung oder Internet prüfen.'
       );
     } finally {
       setSubmittingPin(false);
@@ -508,7 +647,7 @@ export function AdminDashboard({
 
   const handleRotatePin = async (e: FormEvent) => {
     e.preventDefault();
-    if (!credentials || isRotatingPin) return;
+    if (!credentials || !isOwner || isRotatingPin) return;
     setPinRotateStatus(null);
 
     if (newPin.trim().length < 4) {
@@ -541,10 +680,6 @@ export function AdminDashboard({
       });
       setNewPin('');
       setNewPinConfirm('');
-      setTimeout(() => {
-        setShowPinRotate(false);
-        setPinRotateStatus(null);
-      }, 1600);
     } catch {
       setPinRotateStatus({
         text:
@@ -564,6 +699,48 @@ export function AdminDashboard({
     setCredentials(null);
     initialOrdersLoadedRef.current = false;
     seenOrderIdsRef.current.clear();
+  };
+
+  const handleAddSupervisor = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!isOwner || supSubmitting) return;
+    setSupStatus(null);
+
+    setSupSubmitting(true);
+    try {
+      await addSupervisor({
+        email: supEmail,
+        displayName: supName,
+      });
+      setSupEmail('');
+      setSupName('');
+      setSupStatus({
+        text:
+          lang === 'ar'
+            ? 'تمت إضافة المشرف بنجاح! يمكنه الآن تسجيل الدخول بهذا الإيميل لفتح اللانشر.'
+            : 'Moderator erfolgreich hinzugefügt! Er kann sich nun mit dieser E-Mail anmelden.',
+        isError: false,
+      });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : '';
+      setSupStatus({
+        text:
+          code === 'INVALID_EMAIL'
+            ? lang === 'ar'
+              ? 'يرجى كتابة بريد إلكتروني صحيح.'
+              : 'Bitte eine gültige E-Mail-Adresse eingeben.'
+            : code === 'OWNER_ALREADY_ADMIN'
+              ? lang === 'ar'
+                ? 'هذا هو إيميل المالك الرئيسي وهو مفعل بالفعل.'
+                : 'Das ist bereits die Haupt-Admin-E-Mail.'
+              : lang === 'ar'
+                ? 'تعذر إضافة المشرف حالياً.'
+                : 'Hinzufügen fehlgeschlagen.',
+        isError: true,
+      });
+    } finally {
+      setSupSubmitting(false);
+    }
   };
 
   const handleOrderStatusChange = async (order: OrderRecord, nextStatus: OrderStatus) => {
@@ -645,13 +822,13 @@ export function AdminDashboard({
             <div>
               <h3 className="font-display text-[16px] font-extrabold text-[#F4F5F6]">
                 {lang === 'ar'
-                  ? 'تثبيت Kairos Grill على الجهاز'
-                  : 'Kairos Grill auf Gerät installieren'}
+                  ? 'تثبيت لانشر Kairos Admin على الجهاز'
+                  : 'Kairos Admin Launcher installieren'}
               </h3>
               <p className="text-[11px] text-[#A3ACB3]">
                 {lang === 'ar'
-                  ? 'جهاز Sunmi / أندرويد / آيباد'
-                  : 'Sunmi POS / Android / iPad'}
+                  ? 'جهاز الكاشير المحمول / أندرويد / تابلت'
+                  : 'Handheld POS / Android / Tablet'}
               </p>
             </div>
           </div>
@@ -669,21 +846,21 @@ export function AdminDashboard({
           {isIOS ? (
             <p>
               {lang === 'ar'
-                ? 'في سفاري اضغط زر المشاركة (Share) ثم اختر «إضافة إلى الشاشة الرئيسية» وسيظهر التطبيق باسم Kairos Grill.'
+                ? 'في سفاري اضغط زر المشاركة (Share) ثم اختر «إضافة إلى الشاشة الرئيسية» وسيظهر اللانشر باسم Kairos Admin.'
                 : 'Tippen Sie in Safari auf „Teilen“ und wählen Sie „Zum Home-Bildschirm“.'}
             </p>
           ) : (
             <>
               <p className="font-bold text-[#FF8000]">
                 {lang === 'ar'
-                  ? 'خطوات التثبيت على جهاز Sunmi (أندرويد):'
-                  : 'So installieren Sie auf dem Sunmi-Gerät:'}
+                  ? 'خطوات تثبيت اللانشر على جهاز الكاشير:'
+                  : 'So installieren Sie den Admin-Launcher:'}
               </p>
               <ol className="list-decimal list-inside space-y-1.5 text-[12px] text-[#A3ACB3]">
                 <li>
                   {lang === 'ar'
-                    ? 'افتح هذه الصفحة في متصفح Chrome على الجهاز.'
-                    : 'Diese Seite im Chrome-Browser auf dem Gerät öffnen.'}
+                    ? 'افتح صفحة /admin.html في متصفح Chrome على الجهاز.'
+                    : 'Öffnen Sie /admin.html im Chrome-Browser auf dem Gerät.'}
                 </li>
                 <li>
                   {lang === 'ar'
@@ -692,8 +869,8 @@ export function AdminDashboard({
                 </li>
                 <li>
                   {lang === 'ar'
-                    ? 'سيتثبت التطبيق مباشرة باسم Kairos Grill على شاشة الجهاز الرئيسية.'
-                    : 'Die App erscheint danach direkt mit dem Namen „Kairos Grill“ auf dem Startbildschirm.'}
+                    ? 'سيتثبت اللانشر مباشرة باسم Kairos Admin على الشاشة الرئيسية للجهاز بحجم مناسب تماماً.'
+                    : 'Die App erscheint als „Kairos Admin“ direkt auf dem Startbildschirm des Geräts.'}
                 </li>
               </ol>
             </>
@@ -712,190 +889,361 @@ export function AdminDashboard({
   ) : null;
 
   const newComplaintsCount = complaints.filter((c) => c.status === 'new').length;
+  const activeSupervisorsCount = supervisors.filter((s) => s.active).length;
   const filteredOrders =
     orderFilter === 'all' ? orders : orders.filter((o) => o.status === orderFilter);
 
-  if (vaultChecking) {
+  if (!authState.ready) {
     return (
       <div className="min-h-screen bg-[#0B0D0F] flex items-center justify-center p-6">
         <p className="text-[14px] font-bold text-[#A3ACB3]">
-          {lang === 'ar' ? 'جاري تجهيز لوحة التابلت...' : 'Tablet-Empfang wird geladen...'}
+          {lang === 'ar' ? 'جاري التحقق من الجلسة...' : 'Sitzung wird geprüft...'}
         </p>
       </div>
     );
   }
 
-  // PIN Lock / First-Time PIN Setup Screen (Works 100% Free on Vercel / Tablet PWA)
-  if (!credentials) {
+  // Gate 1: Require authenticated Owner or active Supervisor Google account
+  if (!isStaffAuthorized) {
     return (
       <div className="min-h-screen bg-[#0B0D0F] text-[#F4F5F6] flex flex-col">
         {installGuideModal}
         <header className="bg-[#14171A] border-b border-[#262B31]">
-          <div className="max-w-[1100px] mx-auto px-3 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="bg-white rounded-[10px] px-2.5 py-1 inline-flex items-center">
+          <div className="max-w-[1100px] mx-auto px-3 sm:px-6 min-h-14 py-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <img
-                src={KAIROS_ASSETS.logoBanner}
-                alt="Kairos Grill Admin"
-                className="h-8 sm:h-9 w-auto object-contain"
+                src="/pwa-192x192.png"
+                alt="Kairos Admin"
+                className="w-8 h-8 object-contain shrink-0"
               />
+              <span className="font-display text-[14px] sm:text-[16px] font-extrabold text-[#F4F5F6] truncate">
+                Kairos Admin Launcher
+              </span>
             </div>
-            <div className="flex items-center gap-1.5 sm:gap-2">
+            <div className="flex items-center gap-1.5 shrink-0">
               {!isInstalled && (
                 <button
                   type="button"
                   onClick={handleInstallOnDevice}
-                  className="h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[11px] sm:text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
+                  className="h-9 px-2.5 rounded-[10px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
                 >
                   <Download className="w-3.5 h-3.5 shrink-0" />
-                  <span>{lang === 'ar' ? 'تثبيت على الجهاز' : 'Installieren'}</span>
+                  <span>{lang === 'ar' ? 'تثبيت' : 'Install'}</span>
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => onChangeLang(lang === 'ar' ? 'de' : 'ar')}
-                className="h-9 sm:h-10 px-2.5 sm:px-3 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[12px] font-bold text-[#F4F5F6] transition-colors"
+                className="h-9 px-2.5 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[11px] font-bold text-[#F4F5F6]"
               >
                 {lang === 'ar' ? 'DE' : 'AR'}
               </button>
               <button
                 type="button"
                 onClick={onExitAdmin}
-                className="h-9 sm:h-10 px-3 sm:px-4 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[12px] sm:text-[13px] font-bold text-[#F4F5F6] inline-flex items-center gap-1.5 transition-colors"
+                className="h-9 px-2.5 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[11px] font-bold text-[#F4F5F6] inline-flex items-center gap-1 whitespace-nowrap"
               >
-                <ArrowLeft className="w-4 h-4" />
+                <ArrowLeft className="w-3.5 h-3.5" />
                 <span>{lang === 'ar' ? 'المنيو' : 'Menü'}</span>
               </button>
             </div>
           </div>
         </header>
 
-        <main className="flex-1 flex items-center justify-center p-4">
-          <div className="max-w-md w-full bg-[#14171A] rounded-[16px] border border-[#262B31] shadow-[0_12px_32px_rgba(0,0,0,0.45)] p-6 sm:p-8 space-y-5">
+        <main className="flex-1 flex items-center justify-center p-3 sm:p-4">
+          <div className="max-w-md w-full bg-[#14171A] rounded-[16px] border border-[#262B31] shadow-[0_12px_32px_rgba(0,0,0,0.45)] p-5 sm:p-7 space-y-5">
             <div className="text-center space-y-2">
               <img
                 src="/pwa-192x192.png"
-                alt="Kairos Grill Tablet"
-                className="w-20 h-20 mx-auto object-contain"
+                alt="Kairos Admin"
+                className="w-16 h-16 mx-auto object-contain"
               />
-              <h1 className="font-display text-[22px] font-extrabold text-[#F4F5F6]">
-                {vaultExists
-                  ? lang === 'ar'
-                    ? 'استقبال طلبات المطعم (التابلت)'
-                    : 'Kairos Grill Tablet-Empfang'
-                  : lang === 'ar'
-                    ? 'إعداد الرقم السري للتابلت (أول مرة)'
-                    : 'Erste Einrichtung: Admin-PIN wählen'}
+              <h1 className="font-display text-[20px] font-extrabold text-[#F4F5F6]">
+                {lang === 'ar' ? 'لانشر إدارة Kairos Grill' : 'Kairos Grill Admin-Launcher'}
               </h1>
               <p className="text-[13px] text-[#A3ACB3] leading-relaxed">
-                {vaultExists
+                {authState.user
                   ? lang === 'ar'
-                    ? 'أدخل الرقم السري الخاص بصاحب المطعم لفتح شاشة استقبال الطلبات المباشرة على التابلت.'
-                    : 'Geben Sie Ihre geheime Admin-PIN ein, um Live-Bestellungen auf diesem Tablet zu empfangen.'
+                    ? 'هذا الحساب غير مصرح له بإدارة الطلبات أو المشرفين. يرجى تسجيل الدخول بحساب الإدارة أو مشرف مضاف مسبقاً.'
+                    : 'Dieses Konto ist nicht für den Admin-Bereich freigeschaltet. Bitte mit einem autorisierten Admin- oder Moderatoren-Konto anmelden.'
                   : lang === 'ar'
-                    ? 'اختر رقماً سرياً خاصاً بك لحماية شاشة استقبال الطلبات والشكاوي. لن يتمكن أي زبون من الدخول دون هذا الرقم.'
-                    : 'Legen Sie jetzt Ihre persönliche geheime PIN fest, um Bestellungen & Beschwerden exklusiv für das Restaurant zu schützen.'}
+                    ? 'سجّل الدخول بحساب الإدارة أو حساب مشرف معتمد لفتح شاشة استقبال الطلبات والطباعة.'
+                    : 'Melden Sie sich mit Ihrem autorisierten Admin- oder Moderatoren-Konto an, um den Bestell-Empfang zu öffnen.'}
               </p>
             </div>
 
-            <form onSubmit={handlePinSubmit} className="space-y-3.5">
-              <div>
-                <label className="block text-[12px] font-bold text-[#F4F5F6] mb-1">
-                  {vaultExists
-                    ? lang === 'ar'
-                      ? 'الرقم السري (PIN)'
-                      : 'Geheime Admin-PIN'
-                    : lang === 'ar'
-                      ? 'الرقم السري الجديد (4 خانات على الأقل)'
-                      : 'Neue Admin-PIN (mind. 4 Zeichen)'}
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-[#FF8000] absolute top-3.5 left-3.5 pointer-events-none" />
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    autoComplete="off"
-                    value={pinInput}
-                    onChange={(e) => setPinInput(e.target.value)}
-                    placeholder="••••••"
-                    dir="ltr"
-                    className="w-full h-11 pl-10 pr-4 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:border-[#FF8000] focus:bg-[#23282D] focus:outline-none text-[16px] font-bold tracking-widest"
-                  />
-                </div>
-              </div>
-
-              {!vaultExists && (
-                <div>
-                  <label className="block text-[12px] font-bold text-[#F4F5F6] mb-1">
-                    {lang === 'ar' ? 'تأكيد الرقم السري' : 'Admin-PIN bestätigen'}
-                  </label>
-                  <div className="relative">
-                    <ShieldCheck className="w-4 h-4 text-[#4ADE80] absolute top-3.5 left-3.5 pointer-events-none" />
-                    <input
-                      type="password"
-                      inputMode="numeric"
-                      autoComplete="off"
-                      value={pinConfirm}
-                      onChange={(e) => setPinConfirm(e.target.value)}
-                      placeholder="••••••"
-                      dir="ltr"
-                      className="w-full h-11 pl-10 pr-4 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:border-[#FF8000] focus:bg-[#23282D] focus:outline-none text-[16px] font-bold tracking-widest"
-                    />
-                  </div>
-                </div>
-              )}
-
-              <label className="flex items-center gap-2 text-[12px] text-[#A3ACB3] cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={rememberTablet}
-                  onChange={(e) => setRememberTablet(e.target.checked)}
-                  className="w-4 h-4 accent-[#FF8000] rounded"
-                />
-                <span>
-                  {lang === 'ar'
-                    ? 'إبقاء شاشة التابلت مفتوحة على هذا الجهاز'
-                    : 'Auf diesem Tablet angemeldet bleiben'}
-                </span>
-              </label>
-
-              {pinError && (
-                <p className="p-3 rounded-[10px] bg-red-500/15 border border-red-500/35 text-[12px] font-semibold text-red-400">
-                  {pinError}
+            {authState.user && (
+              <div className="p-3 rounded-[12px] bg-[#1C2024] border border-red-500/35 text-center space-y-1">
+                <p className="text-[11px] text-[#A3ACB3]">
+                  {lang === 'ar' ? 'الحساب المسجل حالياً:' : 'Aktuelles Konto:'}
                 </p>
+                <p className="text-[13px] font-bold text-red-400 break-all" dir="ltr">
+                  {authState.user.email}
+                </p>
+              </div>
+            )}
+
+            {authError && (
+              <p className="text-[12px] font-bold text-red-400 text-center">{authError}</p>
+            )}
+
+            <div className="space-y-2.5">
+              {authState.user ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={handleSwitchGoogleAccount}
+                    className="w-full h-12 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[14px] flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <LogIn className="w-4 h-4" />
+                    <span>
+                      {authBusy
+                        ? lang === 'ar'
+                          ? 'جاري التحويل...'
+                          : 'Wird gewechselt...'
+                        : lang === 'ar'
+                          ? 'تبديل إلى حساب الإدارة (Google)'
+                          : 'Mit anderem Google-Konto anmelden'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void signOutAccount()}
+                    className="w-full h-11 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[13px] font-bold transition-colors"
+                  >
+                    {lang === 'ar' ? 'تسجيل الخروج' : 'Abmelden'}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={handleGoogleAdminLogin}
+                  className="w-full h-12 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[14px] flex items-center justify-center gap-2 shadow-[0_8px_20px_rgba(255,128,0,0.28)] transition-colors"
+                >
+                  <LogIn className="w-4 h-4" />
+                  <span>
+                    {authBusy
+                      ? lang === 'ar'
+                        ? 'جاري تسجيل الدخول...'
+                        : 'Anmeldung läuft...'
+                      : lang === 'ar'
+                        ? 'تسجيل الدخول بحساب Google'
+                        : 'Mit Google anmelden'}
+                  </span>
+                </button>
               )}
 
               <button
-                type="submit"
-                disabled={submittingPin}
-                className="w-full h-12 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[14px] shadow-[0_8px_20px_rgba(255,128,0,0.28)] transition-colors"
+                type="button"
+                onClick={onExitAdmin}
+                className="w-full h-11 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#A3ACB3] hover:text-[#F4F5F6] text-[13px] font-bold transition-colors"
               >
-                {submittingPin
-                  ? lang === 'ar'
-                    ? 'جاري التحقق...'
-                    : 'Wird entsperrt...'
-                  : vaultExists
-                    ? lang === 'ar'
-                      ? 'فتح شاشة الطلبات'
-                      : 'Bestell-Empfang öffnen'
-                    : lang === 'ar'
-                      ? 'حفظ الرقم السري وفتح التابلت'
-                      : 'PIN speichern & Tablet starten'}
+                {lang === 'ar' ? 'العودة لصفحة المنيو' : 'Zurück zur Speisekarte'}
               </button>
-            </form>
+            </div>
           </div>
         </main>
       </div>
     );
   }
 
-  // Unlocked Shop Tablet Live Orders & Complaints Dashboard
+  if (vaultChecking) {
+    return (
+      <div className="min-h-screen bg-[#0B0D0F] flex items-center justify-center p-6">
+        <p className="text-[14px] font-bold text-[#A3ACB3]">
+          {lang === 'ar' ? 'جاري تجهيز لانشر الإدارة...' : 'Admin-Launcher wird geladen...'}
+        </p>
+      </div>
+    );
+  }
+
+  // Gate 2: E2EE Kitchen Vault PIN Unlock / Setup (remembered locally per POS device)
+  if (!credentials) {
+    return (
+      <div className="min-h-screen bg-[#0B0D0F] text-[#F4F5F6] flex flex-col">
+        {installGuideModal}
+        <header className="bg-[#14171A] border-b border-[#262B31]">
+          <div className="max-w-[1100px] mx-auto px-3 sm:px-6 min-h-14 py-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <img
+                src="/pwa-192x192.png"
+                alt="Kairos Admin"
+                className="w-8 h-8 object-contain shrink-0"
+              />
+              <span className="font-display text-[14px] font-extrabold text-[#F4F5F6] truncate">
+                Kairos Admin
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!isInstalled && (
+                <button
+                  type="button"
+                  onClick={handleInstallOnDevice}
+                  className="h-9 px-2.5 rounded-[10px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[11px] font-bold inline-flex items-center gap-1 transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                  <span>{lang === 'ar' ? 'تثبيت' : 'Install'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onChangeLang(lang === 'ar' ? 'de' : 'ar')}
+                className="h-9 px-2.5 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[11px] font-bold text-[#F4F5F6]"
+              >
+                {lang === 'ar' ? 'DE' : 'AR'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleFullSignOut()}
+                className="h-9 px-2.5 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[11px] font-bold text-[#A3ACB3] hover:text-red-400"
+              >
+                {lang === 'ar' ? 'خروج' : 'Abmelden'}
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <main className="flex-1 flex items-center justify-center p-3 sm:p-4">
+          <div className="max-w-md w-full bg-[#14171A] rounded-[16px] border border-[#262B31] shadow-[0_12px_32px_rgba(0,0,0,0.45)] p-5 sm:p-7 space-y-4">
+            <div className="text-center space-y-1.5">
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#4ADE80]">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span className="truncate max-w-[240px]" dir="ltr">
+                  {authState.user?.email}
+                </span>
+                <span>·</span>
+                <span>
+                  {isOwner
+                    ? lang === 'ar'
+                      ? 'المالك'
+                      : 'Inhaber'
+                    : lang === 'ar'
+                      ? 'مشرف'
+                      : 'Moderator'}
+                </span>
+              </div>
+              <h1 className="font-display text-[20px] font-extrabold text-[#F4F5F6]">
+                {vaultExists
+                  ? lang === 'ar'
+                    ? 'رمز فك تشفير الطلبات'
+                    : 'Küchen-PIN eingeben'
+                  : lang === 'ar'
+                    ? 'إعداد رمز الحماية (أول مرة)'
+                    : 'Erste Einrichtung: PIN wählen'}
+              </h1>
+              <p className="text-[12.5px] text-[#A3ACB3] leading-relaxed">
+                {!vaultExists && !isOwner
+                  ? lang === 'ar'
+                    ? 'يرجى الطلب من مالك المطعم فتح الصفحة أولاً لضبط الرقم السري للخزنة.'
+                    : 'Bitte zuerst durch den Inhaber die initiale PIN einrichten lassen.'
+                  : vaultExists
+                    ? lang === 'ar'
+                      ? 'أدخل الرقم السري الخاص بالمطعم لفتح الطلبات على هذا الجهاز وحفظه تلقائياً.'
+                      : 'Geben Sie die Restaurant-PIN einmalig für dieses Gerät ein.'
+                    : lang === 'ar'
+                      ? 'اختر رقماً سرياً لتشفير بيانات الطلبات وحمايتها.'
+                      : 'Legen Sie eine geheime PIN zur Entschlüsselung der Bestellungen fest.'}
+              </p>
+            </div>
+
+            {(vaultExists || isOwner) && (
+              <form onSubmit={handlePinSubmit} className="space-y-3">
+                <div>
+                  <label className="block text-[12px] font-bold text-[#F4F5F6] mb-1">
+                    {vaultExists
+                      ? lang === 'ar'
+                        ? 'الرقم السري (PIN)'
+                        : 'Geheime PIN'
+                      : lang === 'ar'
+                        ? 'الرقم السري الجديد (4 خانات على الأقل)'
+                        : 'Neue PIN (mind. 4 Zeichen)'}
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-[#FF8000] absolute top-3.5 left-3.5 pointer-events-none" />
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      value={pinInput}
+                      onChange={(e) => setPinInput(e.target.value)}
+                      placeholder="••••••"
+                      dir="ltr"
+                      className="w-full h-11 pl-10 pr-4 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:border-[#FF8000] focus:bg-[#23282D] focus:outline-none text-[16px] font-bold tracking-widest"
+                    />
+                  </div>
+                </div>
+
+                {!vaultExists && (
+                  <div>
+                    <label className="block text-[12px] font-bold text-[#F4F5F6] mb-1">
+                      {lang === 'ar' ? 'تأكيد الرقم السري' : 'PIN bestätigen'}
+                    </label>
+                    <div className="relative">
+                      <ShieldCheck className="w-4 h-4 text-[#4ADE80] absolute top-3.5 left-3.5 pointer-events-none" />
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        autoComplete="off"
+                        value={pinConfirm}
+                        onChange={(e) => setPinConfirm(e.target.value)}
+                        placeholder="••••••"
+                        dir="ltr"
+                        className="w-full h-11 pl-10 pr-4 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:border-[#FF8000] focus:bg-[#23282D] focus:outline-none text-[16px] font-bold tracking-widest"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <label className="flex items-center gap-2 text-[12px] text-[#A3ACB3] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={rememberTablet}
+                    onChange={(e) => setRememberTablet(e.target.checked)}
+                    className="w-4 h-4 accent-[#FF8000]"
+                  />
+                  <span>
+                    {lang === 'ar'
+                      ? 'تذكر هذا الجهاز لفتح اللانشر تلقائياً'
+                      : 'Auf diesem Gerät merken (Auto-Login)'}
+                  </span>
+                </label>
+
+                {pinError && <p className="text-[12px] font-bold text-red-400">{pinError}</p>}
+
+                <button
+                  type="submit"
+                  disabled={submittingPin}
+                  className="w-full h-12 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[14px] transition-colors shadow-[0_8px_20px_rgba(255,128,0,0.28)]"
+                >
+                  {submittingPin
+                    ? lang === 'ar'
+                      ? 'جاري الفتح...'
+                      : 'Wird entsperrt...'
+                    : vaultExists
+                      ? lang === 'ar'
+                        ? 'فتح لانشر الإدارة'
+                        : 'Admin-Launcher öffnen'
+                      : lang === 'ar'
+                        ? 'حفظ الرقم وبدء التشغيل'
+                        : 'PIN speichern & starten'}
+                </button>
+              </form>
+            )}
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#0B0D0F] text-[#F4F5F6] flex flex-col">
       {installGuideModal}
 
-      {/* Print-Only 58mm/80mm Sunmi Thermal Kitchen Ticket */}
+      {/* Hidden Printable Receipt Element rendered exclusively during browser window.print() */}
       {printOrder && (
-        <div className="hidden print:block bg-white text-black">
+        <div className="hidden print:block print:bg-white print:text-black">
           <ThermalReceiptSlip order={printOrder} paperWidth={paperWidth} />
         </div>
       )}
@@ -911,75 +1259,52 @@ export function AdminDashboard({
         />
       )}
 
-      {/* Top Tablet / Sunmi POS Header */}
-      <header className="sticky top-0 z-40 bg-[#14171A] border-b border-[#262B31] print:hidden">
-        <div className="max-w-[1280px] mx-auto px-3 sm:px-6 py-2.5 sm:py-3 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5">
+      {/* Compact Handheld-Friendly Top Bar (non-sticky so small POS screens keep max viewport area) */}
+      <header className="bg-[#14171A] border-b border-[#262B31] print:hidden">
+        <div className="max-w-[1280px] mx-auto px-3 sm:px-6 py-2.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <img
               src="/pwa-192x192.png"
-              alt="Kairos Grill Tablet"
-              className="w-9 h-9 sm:w-10 sm:h-10 object-contain shrink-0"
+              alt="Kairos Admin"
+              className="w-8 h-8 sm:w-9 sm:h-9 object-contain shrink-0"
             />
-            <div>
-              <h1 className="font-display text-[14px] sm:text-[18px] font-extrabold text-[#F4F5F6] leading-tight">
-                {lang === 'ar' ? 'طلبات Kairos Grill' : 'Kairos Grill Bestellungen'}
+            <div className="min-w-0">
+              <h1 className="font-display text-[14px] sm:text-[17px] font-extrabold text-[#F4F5F6] leading-tight truncate">
+                Kairos Admin
               </h1>
-              <p className="text-[11px] text-[#A3ACB3] tabular-nums">
+              <p className="text-[11px] text-[#A3ACB3] tabular-nums truncate">
                 {pendingCount > 0
                   ? lang === 'ar'
-                    ? `${pendingCount} طلب جديد بانتظار القبول`
-                    : `${pendingCount} neue Bestellung(en) warten`
+                    ? `${pendingCount} طلب جديد بالانتظار`
+                    : `${pendingCount} neue warten`
                   : lang === 'ar'
-                    ? 'متصل لحظياً بالطلبات'
-                    : 'Live mit Bestellungen verbunden'}
+                    ? 'متصل لحظياً'
+                    : 'Live verbunden'}
+                {' · '}
+                {isOwner
+                  ? lang === 'ar'
+                    ? 'المالك'
+                    : 'Inhaber'
+                  : lang === 'ar'
+                    ? 'مشرف'
+                    : 'Moderator'}
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-            {!isInstalled && (
-              <button
-                type="button"
-                onClick={handleInstallOnDevice}
-                className="h-9 sm:h-10 px-3 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[11px] sm:text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
-              >
-                <Download className="w-3.5 h-3.5 shrink-0" />
-                <span>{lang === 'ar' ? 'تثبيت التطبيق' : 'App installieren'}</span>
-              </button>
-            )}
-
-            {soundEnabled && audioLocked && (
-              <button
-                type="button"
-                onClick={() => {
-                  unlockTabletAudio();
-                  playNewOrderBell();
-                  window.setTimeout(() => {
-                    setAudioLocked(isTabletAudioLocked());
-                  }, 120);
-                }}
-                className="h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[11px] sm:text-[12px] font-extrabold inline-flex items-center gap-1.5 transition-colors animate-pulse"
-              >
-                <Bell className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-                <span>
-                  {lang === 'ar' ? 'اضغط لتفعيل صوت الجرس' : 'Ton aktivieren'}
-                </span>
-              </button>
-            )}
-
-            {/* Instant Manual Sync Refresh */}
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={triggerManualSync}
-              className="h-9 sm:h-10 px-2.5 sm:px-3 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[11px] sm:text-[12px] font-bold text-[#F4F5F6] inline-flex items-center gap-1.5 transition-colors"
+              aria-label="Sync"
+              className="h-10 min-w-[40px] px-2.5 rounded-[10px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[11px] font-bold text-[#F4F5F6] inline-flex items-center justify-center gap-1.5 transition-colors"
             >
               <RefreshCw
-                className={`w-3.5 h-3.5 text-[#FF8000] ${isSyncRefreshing ? 'animate-spin' : ''}`}
+                className={`w-4 h-4 text-[#FF8000] ${isSyncRefreshing ? 'animate-spin' : ''}`}
               />
-              <span>{lang === 'ar' ? 'تحديث' : 'Sync'}</span>
+              <span className="hidden sm:inline">{lang === 'ar' ? 'تحديث' : 'Sync'}</span>
             </button>
 
-            {/* Sound Alert Toggle */}
             <button
               type="button"
               onClick={() => {
@@ -991,17 +1316,18 @@ export function AdminDashboard({
                   setAudioLocked(isTabletAudioLocked());
                 }, 120);
               }}
-              className={`h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-[12px] text-[11px] sm:text-[12px] font-bold inline-flex items-center gap-1.5 border transition-colors ${
+              aria-label="Sound toggle"
+              className={`h-10 min-w-[40px] px-2.5 rounded-[10px] text-[11px] font-bold inline-flex items-center justify-center gap-1.5 border transition-colors ${
                 soundEnabled
                   ? 'bg-[#22C55E]/15 border-[#22C55E]/35 text-[#4ADE80]'
                   : 'bg-[#1C2024] border-[#262B31] text-[#A3ACB3]'
               }`}
             >
-              {soundEnabled ? <Bell className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> : <BellOff className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
-              <span>
+              {soundEnabled ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
+              <span className="hidden sm:inline">
                 {soundEnabled
                   ? lang === 'ar'
-                    ? 'الجرس مفعل'
+                    ? 'الجرس'
                     : 'Ton an'
                   : lang === 'ar'
                     ? 'صامت'
@@ -1009,154 +1335,75 @@ export function AdminDashboard({
               </span>
             </button>
 
-            {soundEnabled && (
-              <button
-                type="button"
-                onClick={() => setRepeatRingPending((v) => !v)}
-                className={`h-9 sm:h-10 px-2.5 sm:px-3 rounded-[12px] text-[11px] sm:text-[12px] font-bold border transition-colors ${
-                  repeatRingPending
-                    ? 'bg-[#FF8000]/15 border-[#FF8000]/40 text-[#FF8000]'
-                    : 'bg-[#1C2024] border-[#262B31] text-[#A3ACB3]'
-                }`}
-              >
-                {repeatRingPending
-                  ? lang === 'ar'
-                    ? 'رنين متكرر'
-                    : 'Dauerton'
-                  : lang === 'ar'
-                    ? 'رنة واحدة'
-                    : 'Einzelton'}
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                setShowPinRotate((v) => !v);
-                setPinRotateStatus(null);
-              }}
-              className={`h-9 sm:h-10 px-2.5 sm:px-3 rounded-[12px] border text-[11px] sm:text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors ${
-                showPinRotate
-                  ? 'bg-[#FF8000]/15 border-[#FF8000]/40 text-[#FF8000]'
-                  : 'bg-[#1C2024] hover:bg-[#23282D] border-[#262B31] text-[#F4F5F6]'
-              }`}
-            >
-              <KeyRound className="w-3.5 h-3.5 text-[#FF8000]" />
-              <span>{lang === 'ar' ? 'تغيير الرقم السري' : 'PIN ändern'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onExitAdmin}
-              className="h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[11px] sm:text-[12px] font-bold text-[#F4F5F6] transition-colors"
-            >
-              {lang === 'ar' ? 'المنيو' : 'Menü'}
-            </button>
-
             <button
               type="button"
               onClick={() => onChangeLang(lang === 'ar' ? 'de' : 'ar')}
-              className="h-9 sm:h-10 px-2.5 sm:px-3 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[11px] sm:text-[12px] font-bold text-[#F4F5F6] transition-colors"
+              className="h-10 px-2.5 rounded-[10px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[11px] font-bold text-[#F4F5F6] transition-colors"
             >
               {lang === 'ar' ? 'DE' : 'AR'}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleLockTablet}
-              aria-label="Lock tablet"
-              className="h-9 sm:h-10 px-2.5 sm:px-3 rounded-[12px] bg-[#1C2024] hover:bg-red-500/15 border border-[#262B31] hover:border-red-500/35 text-[11px] sm:text-[12px] font-bold text-[#A3ACB3] hover:text-red-400 inline-flex items-center gap-1.5 transition-colors"
-            >
-              <LogOut className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-              <span className="hidden sm:inline">{lang === 'ar' ? 'قفل' : 'Sperren'}</span>
             </button>
           </div>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 py-6 space-y-5 print:hidden">
-        {/* Optional PIN Change Inline Bar */}
-        {showPinRotate && (
-          <form
-            onSubmit={handleRotatePin}
-            className="bg-[#14171A] rounded-[16px] border border-[#FF8000]/40 p-4 flex flex-wrap items-end gap-3"
+      <main className="flex-1 max-w-[1280px] w-full mx-auto px-3 sm:px-6 pt-3 pb-24 space-y-4 print:hidden">
+        {/* Urgent Audio Unlock Banner if browser blocked autoplay */}
+        {soundEnabled && audioLocked && (
+          <button
+            type="button"
+            onClick={() => {
+              unlockTabletAudio();
+              playNewOrderBell();
+              window.setTimeout(() => {
+                setAudioLocked(isTabletAudioLocked());
+              }, 120);
+            }}
+            className="w-full min-h-[44px] px-4 py-2.5 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[13px] font-extrabold flex items-center justify-center gap-2 transition-colors animate-pulse"
           >
-            <div className="flex-1 min-w-[160px]">
-              <label className="block text-[11px] font-bold text-[#F4F5F6] mb-1">
-                {lang === 'ar' ? 'الرقم السري الجديد' : 'Neue Admin-PIN'}
-              </label>
-              <input
-                type="password"
-                inputMode="numeric"
-                value={newPin}
-                onChange={(e) => setNewPin(e.target.value)}
-                placeholder="••••••"
-                dir="ltr"
-                className="w-full h-10 px-3 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
-              />
-            </div>
-            <div className="flex-1 min-w-[160px]">
-              <label className="block text-[11px] font-bold text-[#F4F5F6] mb-1">
-                {lang === 'ar' ? 'تأكيد الرقم الجديد' : 'Neue PIN bestätigen'}
-              </label>
-              <input
-                type="password"
-                inputMode="numeric"
-                value={newPinConfirm}
-                onChange={(e) => setNewPinConfirm(e.target.value)}
-                placeholder="••••••"
-                dir="ltr"
-                className="w-full h-10 px-3 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="submit"
-                disabled={isRotatingPin}
-                className="h-10 px-4 rounded-[10px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white text-[12px] font-bold transition-colors"
-              >
-                {isRotatingPin
-                  ? lang === 'ar'
-                    ? 'جاري الحفظ...'
-                    : 'Speichern...'
-                  : lang === 'ar'
-                    ? 'حفظ الرقم الجديد'
-                    : 'PIN speichern'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowPinRotate(false);
-                  setPinRotateStatus(null);
-                }}
-                className="h-10 px-3 rounded-[10px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[12px] font-bold transition-colors"
-              >
-                {lang === 'ar' ? 'إغلاق' : 'Schließen'}
-              </button>
-            </div>
-            {pinRotateStatus && (
-              <p
-                className={`w-full text-[12px] font-bold ${
-                  pinRotateStatus.isError ? 'text-red-400' : 'text-[#4ADE80]'
-                }`}
-              >
-                {pinRotateStatus.text}
-              </p>
-            )}
-          </form>
+            <Bell className="w-4 h-4 shrink-0" />
+            <span>
+              {lang === 'ar'
+                ? 'اضغط هنا لتفعيل صوت جرس الطلبات على الجهاز'
+                : 'Hier tippen, um Bestellton auf diesem Gerät zu aktivieren'}
+            </span>
+          </button>
+        )}
+
+        {/* Urgent Pending Order Alert Bar when browsing other launcher tabs */}
+        {pendingCount > 0 && activeSection !== 'orders' && (
+          <button
+            type="button"
+            onClick={() => {
+              setActiveSection('orders');
+              setOrderFilter('pending');
+            }}
+            className="w-full min-h-[48px] px-4 py-3 rounded-[14px] bg-[#FF8000] hover:bg-[#E67300] text-white font-display font-extrabold text-[13px] sm:text-[14px] flex items-center justify-between gap-3 shadow-[0_8px_20px_rgba(255,128,0,0.3)]"
+          >
+            <span className="flex items-center gap-2">
+              <ChefHat className="w-5 h-5 shrink-0" />
+              <span>
+                {lang === 'ar'
+                  ? `يوجد ${pendingCount} طلب جديد بانتظار الاستلام — اضغط للعرض`
+                  : `${pendingCount} neue Bestellung(en) warten — Jetzt öffnen`}
+              </span>
+            </span>
+            <span className="px-2.5 py-1 rounded-[8px] bg-[#0B0D0F] text-[#FF8000] text-[12px] tabular-nums shrink-0">
+              {pendingCount}
+            </span>
+          </button>
         )}
 
         {syncError && (
-          <div className="p-4 rounded-[12px] bg-red-500/15 border border-red-500/35 text-red-400 text-[13px] font-semibold">
+          <div className="p-3.5 rounded-[12px] bg-red-500/15 border border-red-500/35 text-red-400 text-[12.5px] font-semibold">
             {lang === 'ar'
-              ? 'تعذر الاتصال بقائمة الطلبات حالياً. تحقق من الاتصال بالإنترنت وأعد تحميل الصفحة.'
-              : 'Verbindung zur Bestellliste fehlgeschlagen. Bitte Internetverbindung prüfen und neu laden.'}
+              ? 'تعذر الاتصال بقائمة الطلبات حالياً. اضغط تحديث أو تحقق من الإنترنت.'
+              : 'Verbindung zur Bestellliste fehlgeschlagen. Bitte Sync drücken oder Internet prüfen.'}
           </div>
         )}
 
         {actionNotice && (
-          <div className="p-3.5 rounded-[12px] bg-[#22C55E]/15 border border-[#22C55E]/35 text-[#4ADE80] text-[13px] font-bold flex items-center justify-between gap-2">
+          <div className="p-3 rounded-[12px] bg-[#22C55E]/15 border border-[#22C55E]/35 text-[#4ADE80] text-[12.5px] font-bold flex items-center justify-between gap-2">
             <span>{actionNotice}</span>
             <button
               type="button"
@@ -1168,60 +1415,244 @@ export function AdminDashboard({
           </div>
         )}
 
-        {/* Primary Section Switcher: Orders vs Complaints */}
-        <div className="flex flex-wrap items-center gap-2.5 border-b border-[#262B31] pb-4">
-          <button
-            type="button"
-            onClick={() => setActiveTab('orders')}
-            className={`h-11 px-5 rounded-[12px] font-display text-[13px] font-bold inline-flex items-center gap-2 transition-colors ${
-              activeTab === 'orders'
-                ? 'bg-[#FF8000] text-white shadow-[0_6px_16px_rgba(255,128,0,0.25)]'
-                : 'bg-[#14171A] border border-[#262B31] text-[#F4F5F6] hover:bg-[#1C2024]'
-            }`}
-          >
-            <ChefHat className="w-4 h-4" />
-            <span>
-              {lang === 'ar' ? `الطلبات المباشرة (${orders.length})` : `Bestellungen (${orders.length})`}
-            </span>
-            {pendingCount > 0 && (
-              <span className="px-2 py-0.5 rounded-[8px] text-[11px] font-extrabold bg-[#0B0D0F] text-[#FF8000] tabular-nums">
-                {pendingCount}
-              </span>
-            )}
-          </button>
+        {/* Section 1: POS Admin Launcher Home */}
+        {activeSection === 'launcher' && (
+          <div className="space-y-4">
+            <div className="bg-[#14171A] border border-[#262B31] rounded-[16px] p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[11px] font-bold text-[#FF8000]">
+                  {isOwner
+                    ? lang === 'ar'
+                      ? 'صلاحية المالك الرئيسية'
+                      : 'Inhaber-Zugriff'
+                    : lang === 'ar'
+                      ? 'حساب مشرف معتمد'
+                      : 'Moderators-Zugriff'}
+                </p>
+                <p className="font-display text-[15px] sm:text-[17px] font-extrabold text-[#F4F5F6] truncate" dir="ltr">
+                  {authState.user?.email}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {!isInstalled && (
+                  <button
+                    type="button"
+                    onClick={handleInstallOnDevice}
+                    className="h-10 px-3.5 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <Download className="w-4 h-4 shrink-0" />
+                    <span>{lang === 'ar' ? 'تثبيت اللانشر' : 'Launcher installieren'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('complaints')}
-            className={`h-11 px-5 rounded-[12px] font-display text-[13px] font-bold inline-flex items-center gap-2 transition-colors ${
-              activeTab === 'complaints'
-                ? 'bg-[#262B31] text-[#F4F5F6] border border-[#FF8000]/40'
-                : 'bg-[#14171A] border border-[#262B31] text-[#F4F5F6] hover:bg-[#1C2024]'
-            }`}
-          >
-            <MessageSquareWarning className="w-4 h-4" />
-            <span>
-              {lang === 'ar' ? `الشكاوي الواردة (${complaints.length})` : `Beschwerden (${complaints.length})`}
-            </span>
-            {newComplaintsCount > 0 && (
-              <span className="px-2 py-0.5 rounded-[8px] text-[11px] font-extrabold bg-[#FF8000] text-white tabular-nums">
-                {newComplaintsCount}
-              </span>
-            )}
-          </button>
-        </div>
+            {/* Handheld POS Launcher Tile Grid */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+              {/* Tile 1: Live Orders */}
+              <button
+                type="button"
+                onClick={() => setActiveSection('orders')}
+                className={`min-h-[124px] p-4 rounded-[16px] border text-start flex flex-col justify-between transition-colors ${
+                  pendingCount > 0
+                    ? 'bg-[#FF8000]/15 border-[#FF8000]'
+                    : 'bg-[#14171A] hover:bg-[#1C2024] border-[#262B31]'
+                }`}
+              >
+                <div className="flex items-center justify-between w-full">
+                  <div className="w-10 h-10 rounded-[12px] bg-[#FF8000] text-white flex items-center justify-center shrink-0">
+                    <ChefHat className="w-5 h-5" />
+                  </div>
+                  <span className="font-display text-[22px] font-extrabold text-[#F4F5F6] tabular-nums">
+                    {orders.length}
+                  </span>
+                </div>
+                <div>
+                  <p className="font-display text-[14px] font-extrabold text-[#F4F5F6]">
+                    {lang === 'ar' ? 'الطلبات المباشرة' : 'Bestellungen'}
+                  </p>
+                  <p className="text-[11px] font-semibold text-[#FF8000] tabular-nums mt-0.5">
+                    {pendingCount > 0
+                      ? lang === 'ar'
+                        ? `${pendingCount} بانتظار القبول`
+                        : `${pendingCount} offen`
+                      : lang === 'ar'
+                        ? 'لا توجد طلبات معلقة'
+                        : 'Alles angenommen'}
+                  </p>
+                </div>
+              </button>
 
-        {activeTab === 'orders' ? (
-          <>
-            {/* Order Status Filters */}
+              {/* Tile 2: Complaints */}
+              <button
+                type="button"
+                onClick={() => setActiveSection('complaints')}
+                className={`min-h-[124px] p-4 rounded-[16px] border text-start flex flex-col justify-between transition-colors ${
+                  newComplaintsCount > 0
+                    ? 'bg-[#FF8000]/10 border-[#FF8000]/60'
+                    : 'bg-[#14171A] hover:bg-[#1C2024] border-[#262B31]'
+                }`}
+              >
+                <div className="flex items-center justify-between w-full">
+                  <div className="w-10 h-10 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[#FF8000] flex items-center justify-center shrink-0">
+                    <MessageSquareWarning className="w-5 h-5" />
+                  </div>
+                  <span className="font-display text-[22px] font-extrabold text-[#F4F5F6] tabular-nums">
+                    {complaints.length}
+                  </span>
+                </div>
+                <div>
+                  <p className="font-display text-[14px] font-extrabold text-[#F4F5F6]">
+                    {lang === 'ar' ? 'الشكاوي الواردة' : 'Beschwerden'}
+                  </p>
+                  <p className="text-[11px] text-[#A3ACB3] tabular-nums mt-0.5">
+                    {newComplaintsCount > 0
+                      ? lang === 'ar'
+                        ? `${newComplaintsCount} جديدة`
+                        : `${newComplaintsCount} neu`
+                      : lang === 'ar'
+                        ? 'مراجعة الملاحظات'
+                        : 'Feedback ansehen'}
+                  </p>
+                </div>
+              </button>
+
+              {/* Tile 3: Supervisors (Owner ONLY) */}
+              {isOwner && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSection('supervisors')}
+                  className="min-h-[124px] p-4 rounded-[16px] bg-[#14171A] hover:bg-[#1C2024] border border-[#262B31] text-start flex flex-col justify-between transition-colors"
+                >
+                  <div className="flex items-center justify-between w-full">
+                    <div className="w-10 h-10 rounded-[12px] bg-[#22C55E]/15 border border-[#22C55E]/35 text-[#4ADE80] flex items-center justify-center shrink-0">
+                      <Users className="w-5 h-5" />
+                    </div>
+                    <span className="font-display text-[22px] font-extrabold text-[#F4F5F6] tabular-nums">
+                      {activeSupervisorsCount}
+                    </span>
+                  </div>
+                  <div>
+                    <p className="font-display text-[14px] font-extrabold text-[#F4F5F6]">
+                      {lang === 'ar' ? 'المشرفون' : 'Moderatoren'}
+                    </p>
+                    <p className="text-[11px] text-[#A3ACB3] mt-0.5">
+                      {lang === 'ar' ? 'إضافة وإدارة الفريق' : 'Team verwalten'}
+                    </p>
+                  </div>
+                </button>
+              )}
+
+              {/* Tile 4: Bell & Instant Sync */}
+              <button
+                type="button"
+                onClick={() => {
+                  unlockTabletAudio();
+                  playNewOrderBell();
+                  setAudioLocked(isTabletAudioLocked());
+                  triggerManualSync();
+                }}
+                className="min-h-[124px] p-4 rounded-[16px] bg-[#14171A] hover:bg-[#1C2024] border border-[#262B31] text-start flex flex-col justify-between transition-colors"
+              >
+                <div className="flex items-center justify-between w-full">
+                  <div className="w-10 h-10 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[#FF8000] flex items-center justify-center shrink-0">
+                    <Bell className="w-5 h-5" />
+                  </div>
+                  <RefreshCw
+                    className={`w-4 h-4 text-[#A3ACB3] ${isSyncRefreshing ? 'animate-spin' : ''}`}
+                  />
+                </div>
+                <div>
+                  <p className="font-display text-[14px] font-extrabold text-[#F4F5F6]">
+                    {lang === 'ar' ? 'فحص الجرس والمزامنة' : 'Ton & Sync testen'}
+                  </p>
+                  <p className="text-[11px] text-[#A3ACB3] mt-0.5">
+                    {lang === 'ar' ? 'تشغيل الصوت وتنشيط الاتصال' : 'Klingelton & Verbindung'}
+                  </p>
+                </div>
+              </button>
+
+              {/* Tile 5: Printer & Device Settings */}
+              <button
+                type="button"
+                onClick={() => setActiveSection('settings')}
+                className="min-h-[124px] p-4 rounded-[16px] bg-[#14171A] hover:bg-[#1C2024] border border-[#262B31] text-start flex flex-col justify-between transition-colors"
+              >
+                <div className="flex items-center justify-between w-full">
+                  <div className="w-10 h-10 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[#60A5FA] flex items-center justify-center shrink-0">
+                    <Printer className="w-5 h-5" />
+                  </div>
+                  <span className="text-[12px] font-extrabold text-[#FF8000] tabular-nums">
+                    {paperWidth}
+                  </span>
+                </div>
+                <div>
+                  <p className="font-display text-[14px] font-extrabold text-[#F4F5F6]">
+                    {lang === 'ar' ? 'الطباعة والجهاز' : 'Drucker & Gerät'}
+                  </p>
+                  <p className="text-[11px] text-[#A3ACB3] mt-0.5">
+                    {lang === 'ar' ? 'إعدادات الورق والحساب' : 'Bon-Format & PIN'}
+                  </p>
+                </div>
+              </button>
+
+              {/* Tile 6: Storefront Preview */}
+              <button
+                type="button"
+                onClick={onExitAdmin}
+                className="min-h-[124px] p-4 rounded-[16px] bg-[#14171A] hover:bg-[#1C2024] border border-[#262B31] text-start flex flex-col justify-between transition-colors"
+              >
+                <div className="flex items-center justify-between w-full">
+                  <div className="w-10 h-10 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[#F4F5F6] flex items-center justify-center shrink-0">
+                    <Store className="w-5 h-5" />
+                  </div>
+                  <ExternalLink className="w-4 h-4 text-[#A3ACB3]" />
+                </div>
+                <div>
+                  <p className="font-display text-[14px] font-extrabold text-[#F4F5F6]">
+                    {lang === 'ar' ? 'عرض المنيو' : 'Speisekarte'}
+                  </p>
+                  <p className="text-[11px] text-[#A3ACB3] mt-0.5">
+                    {lang === 'ar' ? 'معاينة صفحة الزبائن' : 'Kundenansicht öffnen'}
+                  </p>
+                </div>
+              </button>
+
+              {/* Tile 7: Lock / Sign Out */}
+              <button
+                type="button"
+                onClick={() => void handleFullSignOut()}
+                className="min-h-[124px] p-4 rounded-[16px] bg-[#14171A] hover:bg-red-500/10 border border-[#262B31] hover:border-red-500/40 text-start flex flex-col justify-between transition-colors"
+              >
+                <div className="flex items-center justify-between w-full">
+                  <div className="w-10 h-10 rounded-[12px] bg-red-500/15 text-red-400 flex items-center justify-center shrink-0">
+                    <LogOut className="w-5 h-5" />
+                  </div>
+                </div>
+                <div>
+                  <p className="font-display text-[14px] font-extrabold text-red-400">
+                    {lang === 'ar' ? 'تسجيل الخروج' : 'Abmelden'}
+                  </p>
+                  <p className="text-[11px] text-[#A3ACB3] mt-0.5">
+                    {lang === 'ar' ? 'إغلاق الجلسة والحماية' : 'Sitzung sicher beenden'}
+                  </p>
+                </div>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Section 2: Orders */}
+        {activeSection === 'orders' && (
+          <div className="space-y-4">
             <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
               {(
                 [
                   { id: 'all', ar: `الكل (${orders.length})`, de: `Alle (${orders.length})` },
-                  { id: 'pending', ar: `بانتظار الاستلام (${pendingCount})`, de: `Neu (${pendingCount})` },
+                  { id: 'pending', ar: `جديد (${pendingCount})`, de: `Neu (${pendingCount})` },
                   { id: 'accepted', ar: 'تم الاستلام', de: 'Angenommen' },
-                  { id: 'preparing', ar: 'جاري التحضير', de: 'In Zubereitung' },
-                  { id: 'delivering', ar: 'في التوصيل', de: 'Unterwegs' },
+                  { id: 'preparing', ar: 'تحضير', de: 'Zubereitung' },
+                  { id: 'delivering', ar: 'توصيل', de: 'Unterwegs' },
                   { id: 'completed', ar: 'تم التسليم', de: 'Fertig' },
                   { id: 'cancelled', ar: 'ملغاة', de: 'Storniert' },
                 ] as const
@@ -1230,7 +1661,7 @@ export function AdminDashboard({
                   key={tab.id}
                   type="button"
                   onClick={() => setOrderFilter(tab.id)}
-                  className={`h-10 px-4 rounded-[12px] text-[12px] font-bold whitespace-nowrap shrink-0 transition-colors ${
+                  className={`min-h-[42px] px-3.5 rounded-[12px] text-[12px] font-bold whitespace-nowrap shrink-0 transition-colors ${
                     orderFilter === tab.id
                       ? 'bg-[#FF8000] text-white'
                       : 'bg-[#14171A] border border-[#262B31] text-[#A3ACB3] hover:text-[#F4F5F6] hover:bg-[#1C2024]'
@@ -1242,19 +1673,19 @@ export function AdminDashboard({
             </div>
 
             {filteredOrders.length === 0 ? (
-              <div className="bg-[#14171A] rounded-[16px] border border-[#262B31] p-10 text-center space-y-2">
+              <div className="bg-[#14171A] rounded-[16px] border border-[#262B31] p-8 text-center space-y-2">
                 <ChefHat className="w-9 h-9 text-[#FF8000] mx-auto" />
-                <p className="font-display text-[17px] font-bold text-[#F4F5F6]">
+                <p className="font-display text-[16px] font-bold text-[#F4F5F6]">
                   {lang === 'ar' ? 'لا توجد طلبات في هذا القسم حالياً' : 'Keine Bestellungen vorhanden'}
                 </p>
-                <p className="text-[13px] text-[#A3ACB3]">
+                <p className="text-[12.5px] text-[#A3ACB3]">
                   {lang === 'ar'
-                    ? 'بمجرد أن يطلب أي زبون من الموقع سيصل الطلب والفاتورة على هذا التابلت فوراً مع جرس تنبيه.'
-                    : 'Sobald ein Kunde bestellt, erscheint die Bestellung hier sofort mit akustischem Signal.'}
+                    ? 'بمجرد وصول طلب جديد سيظهر هنا فوراً مع رنين واهتزاز.'
+                    : 'Sobald eine neue Bestellung eingeht, erscheint sie hier sofort mit Signal.'}
                 </p>
               </div>
             ) : (
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {filteredOrders.map((order) => {
                   const statusMeta = STATUS_LABELS[order.status];
                   const isUpdating = updatingOrderId === order.id;
@@ -1270,12 +1701,14 @@ export function AdminDashboard({
                   return (
                     <article
                       key={order.id}
-                      className={`bg-[#14171A] rounded-[16px] border p-5 shadow-[0_8px_24px_rgba(0,0,0,0.35)] flex flex-col justify-between gap-4 ${
-                        order.status === 'pending' ? 'border-[#FF8000] ring-2 ring-[#FF8000]/25' : 'border-[#262B31]'
+                      className={`bg-[#14171A] rounded-[16px] border p-3.5 sm:p-5 shadow-[0_8px_24px_rgba(0,0,0,0.35)] flex flex-col justify-between gap-3.5 ${
+                        order.status === 'pending'
+                          ? 'border-[#FF8000] ring-2 ring-[#FF8000]/25'
+                          : 'border-[#262B31]'
                       }`}
                     >
-                      <div className="space-y-4">
-                        <div className="flex flex-wrap items-start justify-between gap-2 pb-3 border-b border-[#262B31]">
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-start justify-between gap-2 pb-2.5 border-b border-[#262B31]">
                           <div>
                             <div className="flex items-center gap-2 text-[12px] text-[#A3ACB3] tabular-nums">
                               <span className="font-extrabold text-[#F4F5F6] text-[16px]">
@@ -1289,29 +1722,29 @@ export function AdminDashboard({
                               )}
                             </div>
                             <p
-                              className={`inline-block mt-1.5 px-2.5 py-0.5 rounded-[8px] text-[11px] font-bold ${statusMeta.tone}`}
+                              className={`inline-block mt-1 px-2.5 py-0.5 rounded-[8px] text-[11px] font-bold ${statusMeta.tone}`}
                             >
                               {lang === 'ar' ? statusMeta.ar : statusMeta.de}
                             </p>
                           </div>
 
                           <div className="text-end">
-                            <p className="font-display text-[20px] font-extrabold text-[#FF8000] tabular-nums">
+                            <p className="font-display text-[19px] font-extrabold text-[#FF8000] tabular-nums">
                               {formatEuro(order.total)}
                             </p>
                             <p className="text-[11px] font-semibold text-[#A3ACB3]">
                               {order.paymentMethod === 'payment_link'
                                 ? lang === 'ar'
-                                  ? 'رابط دفع إلكتروني'
-                                  : 'Online-Zahlung'
+                                  ? 'رابط دفع'
+                                  : 'Online'
                                 : lang === 'ar'
-                                  ? 'نقداً عند الاستلام'
-                                  : 'Barzahlung'}
+                                  ? 'نقداً'
+                                  : 'Bar'}
                             </p>
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[13px] bg-[#1C2024] border border-[#262B31] rounded-[12px] p-3.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[13px] bg-[#1C2024] border border-[#262B31] rounded-[12px] p-3">
                           <div className="space-y-1">
                             <p className="font-bold text-[#F4F5F6]">{order.customerName}</p>
                             <a
@@ -1326,7 +1759,7 @@ export function AdminDashboard({
                           <div className="space-y-1">
                             <p className="font-semibold text-[#F4F5F6] flex items-start gap-1.5">
                               <MapPin className="w-4 h-4 text-[#FF8000] shrink-0 mt-0.5" />
-                              <span>{order.address}</span>
+                              <span className="break-words">{order.address}</span>
                             </p>
                             {order.orderMode === 'delivery' && (order.gpsText || order.address) && (
                               <a
@@ -1342,11 +1775,11 @@ export function AdminDashboard({
                                 <span>
                                   {order.gpsText
                                     ? lang === 'ar'
-                                      ? 'فتح الإحداثيات على Google Maps'
-                                      : 'GPS-Standort in Google Maps'
+                                      ? 'خريطة GPS'
+                                      : 'GPS-Karte'
                                     : lang === 'ar'
-                                      ? 'فتح العنوان على Google Maps'
-                                      : 'Adresse in Google Maps suchen'}
+                                      ? 'بحث Google Maps'
+                                      : 'Google Maps'}
                                 </span>
                                 <ExternalLink className="w-3 h-3" />
                               </a>
@@ -1374,11 +1807,11 @@ export function AdminDashboard({
 
                           {order.notes && (
                             <p className="mt-2 pt-2 border-t border-[#262B31] text-[12px] font-semibold text-[#FF8000]">
-                              {lang === 'ar' ? 'ملاحظات الزبون:' : 'Hinweis:'} {order.notes}
+                              {lang === 'ar' ? 'ملاحظات:' : 'Hinweis:'} {order.notes}
                             </p>
                           )}
 
-                          <div className="pt-2 border-t border-[#262B31] flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#A3ACB3] tabular-nums">
+                          <div className="pt-2 border-t border-[#262B31] flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#A3ACB3] tabular-nums">
                             <span>{lang === 'ar' ? 'صافي:' : 'Netto:'} {formatEuro(order.subtotal)}</span>
                             {order.foodTax > 0 && <span>7%: +{formatEuro(order.foodTax)}</span>}
                             {order.drinksTax > 0 && <span>19%: +{formatEuro(order.drinksTax)}</span>}
@@ -1393,12 +1826,10 @@ export function AdminDashboard({
                             type="button"
                             disabled={isUpdating}
                             onClick={() => handleOrderStatusChange(order, 'accepted')}
-                            className="flex-1 min-w-[160px] h-11 px-4 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
+                            className="flex-1 min-w-[140px] h-11 px-3.5 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-1.5 transition-colors"
                           >
                             <Check className="w-4 h-4" />
-                            <span>
-                              {lang === 'ar' ? 'تم استلام الطلب' : 'Bestellung annehmen'}
-                            </span>
+                            <span>{lang === 'ar' ? 'استلام الطلب' : 'Annehmen'}</span>
                           </button>
                         )}
 
@@ -1407,10 +1838,10 @@ export function AdminDashboard({
                             type="button"
                             disabled={isUpdating}
                             onClick={() => handleOrderStatusChange(order, 'preparing')}
-                            className="h-11 px-4 rounded-[12px] bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-[12px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                            className="h-11 px-3.5 rounded-[12px] bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-[12px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
                           >
                             <ChefHat className="w-4 h-4" />
-                            <span>{lang === 'ar' ? 'جاري التحضير' : 'Zubereiten'}</span>
+                            <span>{lang === 'ar' ? 'تحضير' : 'Zubereiten'}</span>
                           </button>
                         )}
 
@@ -1419,10 +1850,10 @@ export function AdminDashboard({
                             type="button"
                             disabled={isUpdating}
                             onClick={() => handleOrderStatusChange(order, 'delivering')}
-                            className="h-11 px-4 rounded-[12px] bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-60 text-white text-[12px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                            className="h-11 px-3.5 rounded-[12px] bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-60 text-white text-[12px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
                           >
                             <Truck className="w-4 h-4" />
-                            <span>{lang === 'ar' ? 'خرج للتوصيل' : 'Unterwegs'}</span>
+                            <span>{lang === 'ar' ? 'توصيل' : 'Unterwegs'}</span>
                           </button>
                         )}
 
@@ -1431,7 +1862,7 @@ export function AdminDashboard({
                             type="button"
                             disabled={isUpdating}
                             onClick={() => handleOrderStatusChange(order, 'completed')}
-                            className="h-11 px-4 rounded-[12px] bg-[#262B31] hover:bg-[#323840] disabled:opacity-60 text-[#F4F5F6] text-[12px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                            className="h-11 px-3.5 rounded-[12px] bg-[#262B31] hover:bg-[#323840] disabled:opacity-60 text-[#F4F5F6] text-[12px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
                           >
                             <Check className="w-4 h-4" />
                             <span>{lang === 'ar' ? 'تم التسليم' : 'Fertig'}</span>
@@ -1443,22 +1874,22 @@ export function AdminDashboard({
                             type="button"
                             disabled={isUpdating}
                             onClick={() => handleOrderStatusChange(order, 'cancelled')}
-                            className="h-11 px-3.5 rounded-[12px] bg-red-500/15 hover:bg-red-500/25 text-red-400 border border-red-500/35 text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
+                            className="h-11 px-3 rounded-[12px] bg-red-500/15 hover:bg-red-500/25 text-red-400 border border-red-500/35 text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
                           >
                             <XCircle className="w-4 h-4" />
                             <span>{lang === 'ar' ? 'إلغاء' : 'Stornieren'}</span>
                           </button>
                         )}
 
-                        {(order.status === 'completed' || order.status === 'cancelled') ? (
+                        {order.status === 'completed' || order.status === 'cancelled' ? (
                           <button
                             type="button"
                             disabled={isUpdating}
                             onClick={() => handleDeleteOrderFromList(order)}
-                            className="h-11 px-3.5 rounded-[12px] bg-red-500/15 hover:bg-red-500/25 disabled:opacity-60 text-red-400 border border-red-500/35 text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
+                            className="h-11 px-3 rounded-[12px] bg-red-500/15 hover:bg-red-500/25 disabled:opacity-60 text-red-400 border border-red-500/35 text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
                           >
                             <Trash2 className="w-4 h-4" />
-                            <span>{lang === 'ar' ? 'حذف من القائمة' : 'Aus Liste löschen'}</span>
+                            <span>{lang === 'ar' ? 'حذف' : 'Löschen'}</span>
                           </button>
                         ) : confirmDeleteOrderId === order.id ? (
                           <div className="inline-flex items-center gap-1.5">
@@ -1466,18 +1897,18 @@ export function AdminDashboard({
                               type="button"
                               disabled={isUpdating}
                               onClick={() => handleDeleteOrderFromList(order)}
-                              className="h-11 px-3.5 rounded-[12px] bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
+                              className="h-11 px-3 rounded-[12px] bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-[12px] font-bold inline-flex items-center gap-1 transition-colors"
                             >
                               <Trash2 className="w-4 h-4" />
-                              <span>{lang === 'ar' ? 'تأكيد الحذف' : 'Löschen bestätigen'}</span>
+                              <span>{lang === 'ar' ? 'تأكيد' : 'Ja, löschen'}</span>
                             </button>
                             <button
                               type="button"
                               disabled={isUpdating}
                               onClick={() => setConfirmDeleteOrderId(null)}
-                              className="h-11 px-3 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] text-[#F4F5F6] border border-[#262B31] text-[12px] font-bold transition-colors"
+                              className="h-11 px-2.5 rounded-[12px] bg-[#1C2024] text-[#F4F5F6] border border-[#262B31] text-[12px] font-bold"
                             >
-                              {lang === 'ar' ? 'تراجع' : 'Abbrechen'}
+                              {lang === 'ar' ? 'إلغاء' : 'Nein'}
                             </button>
                           </div>
                         ) : (
@@ -1485,10 +1916,10 @@ export function AdminDashboard({
                             type="button"
                             disabled={isUpdating}
                             onClick={() => setConfirmDeleteOrderId(order.id)}
-                            className="h-11 px-3.5 rounded-[12px] bg-red-500/15 hover:bg-red-500/25 disabled:opacity-60 text-red-400 border border-red-500/35 text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
+                            className="h-11 px-3 rounded-[12px] bg-red-500/15 hover:bg-red-500/25 disabled:opacity-60 text-red-400 border border-red-500/35 text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
                           >
                             <Trash2 className="w-4 h-4" />
-                            <span>{lang === 'ar' ? 'حذف من القائمة' : 'Aus Liste löschen'}</span>
+                            <span>{lang === 'ar' ? 'حذف' : 'Löschen'}</span>
                           </button>
                         )}
 
@@ -1498,7 +1929,7 @@ export function AdminDashboard({
                           className="h-11 px-3.5 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] text-[#F4F5F6] border border-[#262B31] text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
                         >
                           <Printer className="w-4 h-4 text-[#FF8000]" />
-                          <span>{lang === 'ar' ? 'طباعة (58mm)' : 'Bon 58mm'}</span>
+                          <span>{lang === 'ar' ? `طباعة (${paperWidth})` : `Bon ${paperWidth}`}</span>
                         </button>
 
                         <a
@@ -1512,7 +1943,7 @@ export function AdminDashboard({
                           className="h-11 px-3.5 rounded-[12px] bg-[#22C55E]/15 hover:bg-[#22C55E]/25 text-[#4ADE80] border border-[#22C55E]/35 text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
                         >
                           <MessageCircle className="w-4 h-4" />
-                          <span>{lang === 'ar' ? 'واتساب للزبون' : 'WhatsApp'}</span>
+                          <span>{lang === 'ar' ? 'واتساب' : 'WhatsApp'}</span>
                         </a>
                       </div>
                     </article>
@@ -1520,20 +1951,17 @@ export function AdminDashboard({
                 })}
               </div>
             )}
-          </>
-        ) : (
-          /* Complaints Management Section */
+          </div>
+        )}
+
+        {/* Section 3: Complaints */}
+        {activeSection === 'complaints' && (
           <div className="space-y-4">
             {complaints.length === 0 ? (
-              <div className="bg-[#14171A] rounded-[16px] border border-[#262B31] p-10 text-center space-y-2">
+              <div className="bg-[#14171A] rounded-[16px] border border-[#262B31] p-8 text-center space-y-2">
                 <MessageSquareWarning className="w-9 h-9 text-[#FF8000] mx-auto" />
-                <p className="font-display text-[17px] font-bold text-[#F4F5F6]">
+                <p className="font-display text-[16px] font-bold text-[#F4F5F6]">
                   {lang === 'ar' ? 'لا توجد شكاوي أو ملاحظات حالياً' : 'Keine Beschwerden vorhanden'}
-                </p>
-                <p className="text-[13px] text-[#A3ACB3]">
-                  {lang === 'ar'
-                    ? 'أي شكوى يرسلها الزبون من قسم «الإدارة» ستظهر هنا فوراً للمتابعة.'
-                    : 'Sobald ein Kunde eine Meldung einreicht, erscheint sie hier.'}
                 </p>
               </div>
             ) : (
@@ -1554,11 +1982,11 @@ export function AdminDashboard({
                   return (
                     <article
                       key={c.id}
-                      className={`bg-[#14171A] rounded-[16px] border p-5 space-y-3.5 ${
+                      className={`bg-[#14171A] rounded-[16px] border p-4 sm:p-5 space-y-3 ${
                         c.status === 'new' ? 'border-[#FF8000]' : 'border-[#262B31]'
                       }`}
                     >
-                      <div className="flex flex-wrap items-start justify-between gap-2 pb-3 border-b border-[#262B31]">
+                      <div className="flex flex-wrap items-start justify-between gap-2 pb-2.5 border-b border-[#262B31]">
                         <div>
                           <div className="flex items-center gap-2 text-[12px] text-[#A3ACB3] tabular-nums">
                             <span className="font-extrabold text-[#F4F5F6] text-[15px]">
@@ -1571,7 +1999,7 @@ export function AdminDashboard({
                               </>
                             )}
                           </div>
-                          <p className="text-[12px] font-bold text-[#FF8000] mt-1">
+                          <p className="text-[12px] font-bold text-[#FF8000] mt-0.5">
                             {lang === 'ar' ? catLabel.ar : catLabel.de}
                           </p>
                         </div>
@@ -1583,7 +2011,7 @@ export function AdminDashboard({
                         </span>
                       </div>
 
-                      <div className="bg-[#1C2024] border border-[#262B31] rounded-[12px] p-3.5 space-y-1 text-[13px]">
+                      <div className="bg-[#1C2024] border border-[#262B31] rounded-[12px] p-3 space-y-1 text-[13px]">
                         <p className="font-bold text-[#F4F5F6]">{c.customerName}</p>
                         {c.customerPhone && (
                           <a
@@ -1601,45 +2029,46 @@ export function AdminDashboard({
                         )}
                       </div>
 
-                      <p className="text-[13px] text-[#F4F5F6] leading-relaxed bg-[#1C2024] border border-[#262B31] rounded-[10px] p-3">
+                      <p className="text-[13px] text-[#F4F5F6] leading-relaxed whitespace-pre-wrap">
                         {c.message}
                       </p>
 
-                      <div className="space-y-2">
+                      <div>
+                        <label className="block text-[11px] font-bold text-[#A3ACB3] mb-1">
+                          {lang === 'ar' ? 'ملاحظة داخلية:' : 'Interne Notiz:'}
+                        </label>
                         <input
                           type="text"
-                          maxLength={300}
                           value={noteDrafts[c.id] ?? c.adminNote ?? ''}
                           onChange={(e) =>
                             setNoteDrafts((prev) => ({ ...prev, [c.id]: e.target.value }))
                           }
                           placeholder={
                             lang === 'ar'
-                              ? 'ملاحظة الإدارة الداخلية (اختياري)...'
-                              : 'Interne Notiz (optional)...'
+                              ? 'تم التواصل مع الزبون / تم التعويض...'
+                              : 'Notiz speichern...'
                           }
-                          className="w-full h-10 px-3 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[12px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
+                          className="w-full h-10 px-3 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 text-[12px] focus:border-[#FF8000] focus:outline-none"
                         />
+                      </div>
 
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            disabled={isUpdating}
-                            onClick={() => handleComplaintStatusChange(c, 'reviewed')}
-                            className="h-10 px-3.5 rounded-[10px] bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-[12px] font-bold transition-colors"
-                          >
-                            {lang === 'ar' ? 'قيد المراجعة' : 'In Prüfung'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isUpdating}
-                            onClick={() => handleComplaintStatusChange(c, 'resolved')}
-                            className="h-10 px-3.5 rounded-[10px] bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white text-[12px] font-bold transition-colors inline-flex items-center gap-1.5"
-                          >
-                            <Check className="w-4 h-4" />
-                            <span>{lang === 'ar' ? 'تم الحل' : 'Gelöst'}</span>
-                          </button>
-                        </div>
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={isUpdating}
+                          onClick={() => handleComplaintStatusChange(c, 'reviewed')}
+                          className="h-10 px-3.5 rounded-[10px] bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-[12px] font-bold transition-colors"
+                        >
+                          {lang === 'ar' ? 'قيد المراجعة' : 'In Bearbeitung'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isUpdating}
+                          onClick={() => handleComplaintStatusChange(c, 'resolved')}
+                          className="h-10 px-3.5 rounded-[10px] bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white text-[12px] font-bold transition-colors"
+                        >
+                          {lang === 'ar' ? 'تمت المعالجة' : 'Als gelöst markieren'}
+                        </button>
                       </div>
                     </article>
                   );
@@ -1648,7 +2077,481 @@ export function AdminDashboard({
             )}
           </div>
         )}
+
+        {/* Section 4: Supervisors Management (Owner ONLY) */}
+        {activeSection === 'supervisors' && isOwner && (
+          <div className="space-y-4">
+            <form
+              onSubmit={handleAddSupervisor}
+              className="bg-[#14171A] rounded-[16px] border border-[#262B31] p-4 sm:p-5 space-y-3.5"
+            >
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-[10px] bg-[#FF8000]/15 text-[#FF8000] flex items-center justify-center shrink-0">
+                  <UserPlus className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="font-display text-[16px] font-extrabold text-[#F4F5F6]">
+                    {lang === 'ar' ? 'إضافة مشرف جديد بالإيميل' : 'Neuen Moderator per E-Mail hinzufügen'}
+                  </h2>
+                  <p className="text-[11.5px] text-[#A3ACB3]">
+                    {lang === 'ar'
+                      ? 'عند تسجيل دخول المشرف بنفس هذا الإيميل يفتح له لانشر الطلبات تلقائياً.'
+                      : 'Meldet sich diese Person mit dieser E-Mail an, öffnet sich automatisch der Admin-Launcher.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[12px] font-bold text-[#F4F5F6] mb-1">
+                    {lang === 'ar' ? 'بريد Google للمشرف *' : 'Google E-Mail-Adresse *'}
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={supEmail}
+                    onChange={(e) => setSupEmail(e.target.value)}
+                    placeholder="name@gmail.com"
+                    dir="ltr"
+                    className="w-full h-11 px-3.5 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[12px] font-bold text-[#F4F5F6] mb-1">
+                    {lang === 'ar' ? 'اسم المشرف / الوصف' : 'Name / Bezeichnung'}
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={80}
+                    value={supName}
+                    onChange={(e) => setSupName(e.target.value)}
+                    placeholder={lang === 'ar' ? 'مثال: كاشير الشفت المسائي' : 'z. B. Kasse / Schichtleiter'}
+                    className="w-full h-11 px-3.5 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
+                  />
+                </div>
+              </div>
+
+              {supStatus && (
+                <p
+                  className={`text-[12px] font-bold ${
+                    supStatus.isError ? 'text-red-400' : 'text-[#4ADE80]'
+                  }`}
+                >
+                  {supStatus.text}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={supSubmitting}
+                className="w-full sm:w-auto h-11 px-5 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>
+                  {supSubmitting
+                    ? lang === 'ar'
+                      ? 'جاري الحفظ...'
+                      : 'Speichern...'
+                    : lang === 'ar'
+                      ? 'إضافة المشرف وتفعيل صلاحيته'
+                      : 'Moderator hinzufügen'}
+                </span>
+              </button>
+            </form>
+
+            {/* Supervisors List */}
+            <div className="space-y-2.5">
+              <h3 className="font-display text-[15px] font-extrabold text-[#F4F5F6]">
+                {lang === 'ar'
+                  ? `قائمة المشرفين (${supervisors.length})`
+                  : `Aktuelle Moderatoren (${supervisors.length})`}
+              </h3>
+
+              {supervisors.length === 0 ? (
+                <div className="bg-[#14171A] rounded-[16px] border border-[#262B31] p-6 text-center text-[13px] text-[#A3ACB3]">
+                  {lang === 'ar'
+                    ? 'لم تتم إضافة مشرفين بعد. أنت المالك الوحيد حالياً.'
+                    : 'Noch keine Moderatoren hinzugefügt.'}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {supervisors.map((sup) => (
+                    <div
+                      key={sup.id}
+                      className="bg-[#14171A] rounded-[14px] border border-[#262B31] p-4 flex flex-col justify-between gap-3"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-display text-[15px] font-bold text-[#F4F5F6] truncate">
+                            {sup.displayName}
+                          </p>
+                          <p className="text-[12px] text-[#A3ACB3] break-all" dir="ltr">
+                            {sup.email}
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-[8px] text-[11px] font-bold shrink-0 ${
+                            sup.active
+                              ? 'bg-[#22C55E]/15 text-[#4ADE80]'
+                              : 'bg-[#1C2024] text-[#A3ACB3]'
+                          }`}
+                        >
+                          {sup.active
+                            ? lang === 'ar'
+                              ? 'مفعّل'
+                              : 'Aktiv'
+                            : lang === 'ar'
+                              ? 'موقوف'
+                              : 'Pausiert'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#262B31]">
+                        <button
+                          type="button"
+                          onClick={() => void toggleSupervisorActive(sup, !sup.active)}
+                          className="flex-1 h-10 px-3 rounded-[10px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[12px] font-bold text-[#F4F5F6] inline-flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          {sup.active ? (
+                            <>
+                              <PauseCircle className="w-4 h-4 text-[#FF8000]" />
+                              <span>{lang === 'ar' ? 'إيقاف مؤقت' : 'Pausieren'}</span>
+                            </>
+                          ) : (
+                            <>
+                              <PlayCircle className="w-4 h-4 text-[#4ADE80]" />
+                              <span>{lang === 'ar' ? 'تفعيل' : 'Aktivieren'}</span>
+                            </>
+                          )}
+                        </button>
+
+                        {confirmRemoveSupId === sup.id ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmRemoveSupId(null);
+                                void removeSupervisor(sup.id);
+                              }}
+                              className="h-10 px-3 rounded-[10px] bg-red-600 hover:bg-red-700 text-white text-[12px] font-bold"
+                            >
+                              {lang === 'ar' ? 'تأكيد الحذف' : 'Löschen'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRemoveSupId(null)}
+                              className="h-10 px-2.5 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[12px] text-[#F4F5F6]"
+                            >
+                              {lang === 'ar' ? 'تراجع' : 'Abbruch'}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRemoveSupId(sup.id)}
+                            className="h-10 px-3 rounded-[10px] bg-red-500/15 hover:bg-red-500/25 border border-red-500/35 text-red-400 text-[12px] font-bold inline-flex items-center gap-1.5"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                            <span>{lang === 'ar' ? 'حذف' : 'Entfernen'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Section 5: Device, Printer, Sound & Security Settings */}
+        {activeSection === 'settings' && (
+          <div className="space-y-4">
+            {/* Sound & Alert Settings */}
+            <div className="bg-[#14171A] rounded-[16px] border border-[#262B31] p-4 space-y-3">
+              <h2 className="font-display text-[15px] font-extrabold text-[#F4F5F6]">
+                {lang === 'ar' ? 'الجرس والتنبيهات' : 'Klingelton & Benachrichtigungen'}
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    unlockTabletAudio();
+                    const next = !soundEnabled;
+                    setSoundEnabled(next);
+                    if (next) playNewOrderBell();
+                    setAudioLocked(isTabletAudioLocked());
+                  }}
+                  className={`h-11 px-4 rounded-[12px] text-[13px] font-bold border inline-flex items-center justify-center gap-2 transition-colors ${
+                    soundEnabled
+                      ? 'bg-[#22C55E]/15 border-[#22C55E]/35 text-[#4ADE80]'
+                      : 'bg-[#1C2024] border-[#262B31] text-[#A3ACB3]'
+                  }`}
+                >
+                  {soundEnabled ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
+                  <span>
+                    {soundEnabled
+                      ? lang === 'ar'
+                        ? 'الجرس مفعل'
+                        : 'Ton aktiviert'
+                      : lang === 'ar'
+                        ? 'الجرس صامت'
+                        : 'Stummgeschaltet'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRepeatRingPending((v) => !v)}
+                  className={`h-11 px-4 rounded-[12px] text-[13px] font-bold border transition-colors ${
+                    repeatRingPending
+                      ? 'bg-[#FF8000]/15 border-[#FF8000]/40 text-[#FF8000]'
+                      : 'bg-[#1C2024] border-[#262B31] text-[#A3ACB3]'
+                  }`}
+                >
+                  {repeatRingPending
+                    ? lang === 'ar'
+                      ? 'رنين متكرر كل 8 ثوانٍ'
+                      : 'Dauerton (alle 8 Sek.)'
+                    : lang === 'ar'
+                      ? 'رنة واحدة فقط'
+                      : 'Nur Einzelton'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    unlockTabletAudio();
+                    playNewOrderBell();
+                    setAudioLocked(isTabletAudioLocked());
+                  }}
+                  className="h-11 px-4 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[13px] font-bold"
+                >
+                  {lang === 'ar' ? 'تجربة رنة الجرس الآن' : 'Klingelton testen'}
+                </button>
+              </div>
+            </div>
+
+            {/* Thermal Printer Paper Width */}
+            <div className="bg-[#14171A] rounded-[16px] border border-[#262B31] p-4 space-y-3">
+              <h2 className="font-display text-[15px] font-extrabold text-[#F4F5F6]">
+                {lang === 'ar' ? 'حجم ورق الطابعة الحرارية' : 'Thermodrucker-Papierformat'}
+              </h2>
+              <div className="grid grid-cols-2 gap-2.5">
+                {(['58mm', '80mm'] as const).map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    onClick={() => setPaperWidth(w)}
+                    className={`h-11 px-4 rounded-[12px] text-[13px] font-bold border tabular-nums transition-colors ${
+                      paperWidth === w
+                        ? 'bg-[#FF8000] border-[#FF8000] text-white'
+                        : 'bg-[#1C2024] border-[#262B31] text-[#F4F5F6]'
+                    }`}
+                  >
+                    {w} {w === '58mm' ? (lang === 'ar' ? '(جهاز الكاشير)' : '(Handheld)') : ''}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Install Launcher & Storefront Switch */}
+            <div className="bg-[#14171A] rounded-[16px] border border-[#262B31] p-4 space-y-3">
+              <h2 className="font-display text-[15px] font-extrabold text-[#F4F5F6]">
+                {lang === 'ar' ? 'تثبيت اللانشر والحساب' : 'App-Launcher & Konto'}
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {!isInstalled && (
+                  <button
+                    type="button"
+                    onClick={handleInstallOnDevice}
+                    className="h-11 px-4 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[13px] font-bold inline-flex items-center justify-center gap-2"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>{lang === 'ar' ? 'تثبيت لانشر Kairos Admin' : 'Admin-Launcher installieren'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onExitAdmin}
+                  className="h-11 px-4 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[13px] font-bold inline-flex items-center justify-center gap-2"
+                >
+                  <Store className="w-4 h-4 text-[#FF8000]" />
+                  <span>{lang === 'ar' ? 'معاينة المنيو للزبائن' : 'Kunden-Menü ansehen'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLockTablet}
+                  className="h-11 px-4 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[13px] font-bold inline-flex items-center justify-center gap-2"
+                >
+                  <Lock className="w-4 h-4 text-[#FF8000]" />
+                  <span>{lang === 'ar' ? 'قفل برمز التشفير' : 'PIN sperren'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleFullSignOut()}
+                  className="h-11 px-4 rounded-[12px] bg-red-500/15 hover:bg-red-500/25 border border-red-500/35 text-red-400 text-[13px] font-bold inline-flex items-center justify-center gap-2"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>{lang === 'ar' ? 'تسجيل الخروج الكامل' : 'Vollständig abmelden'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Rotate Kitchen PIN (Owner ONLY) */}
+            {isOwner && (
+              <form
+                onSubmit={handleRotatePin}
+                className="bg-[#14171A] rounded-[16px] border border-[#262B31] p-4 space-y-3"
+              >
+                <div className="flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-[#FF8000]" />
+                  <h2 className="font-display text-[15px] font-extrabold text-[#F4F5F6]">
+                    {lang === 'ar' ? 'تغيير الرقم السري للخزنة (PIN)' : 'Küchen-PIN ändern'}
+                  </h2>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#F4F5F6] mb-1">
+                      {lang === 'ar' ? 'الرقم السري الجديد' : 'Neue PIN'}
+                    </label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      value={newPin}
+                      onChange={(e) => setNewPin(e.target.value)}
+                      placeholder="••••••"
+                      dir="ltr"
+                      className="w-full h-10 px-3 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#F4F5F6] mb-1">
+                      {lang === 'ar' ? 'تأكيد الرقم الجديد' : 'PIN bestätigen'}
+                    </label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      value={newPinConfirm}
+                      onChange={(e) => setNewPinConfirm(e.target.value)}
+                      placeholder="••••••"
+                      dir="ltr"
+                      className="w-full h-10 px-3 rounded-[10px] bg-[#1C2024] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
+                    />
+                  </div>
+                </div>
+                {pinRotateStatus && (
+                  <p
+                    className={`text-[12px] font-bold ${
+                      pinRotateStatus.isError ? 'text-red-400' : 'text-[#4ADE80]'
+                    }`}
+                  >
+                    {pinRotateStatus.text}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  disabled={isRotatingPin}
+                  className="h-10 px-4 rounded-[10px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white text-[12px] font-bold transition-colors"
+                >
+                  {isRotatingPin
+                    ? lang === 'ar'
+                      ? 'جاري الحفظ...'
+                      : 'Speichern...'
+                    : lang === 'ar'
+                      ? 'حفظ الرقم الجديد'
+                      : 'Neue PIN speichern'}
+                </button>
+              </form>
+            )}
+          </div>
+        )}
       </main>
+
+      {/* Sticky Bottom Thumb Launcher Dock tailored for handheld POS terminals */}
+      <nav
+        aria-label="POS Launcher Navigation"
+        className="fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#14171A]/95 backdrop-blur-md border-t border-[#262B31] print:hidden"
+      >
+        <div
+          className={`max-w-[1280px] mx-auto h-full grid ${
+            isOwner ? 'grid-cols-5' : 'grid-cols-4'
+          } items-center`}
+        >
+          <button
+            type="button"
+            onClick={() => setActiveSection('launcher')}
+            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+              activeSection === 'launcher' ? 'text-[#FF8000]' : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
+            }`}
+          >
+            <LayoutGrid className="w-5 h-5" />
+            <span>{lang === 'ar' ? 'اللانشر' : 'Launcher'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSection('orders')}
+            className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+              activeSection === 'orders' ? 'text-[#FF8000]' : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
+            }`}
+          >
+            <div className="relative">
+              <ChefHat className="w-5 h-5" />
+              {pendingCount > 0 && (
+                <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[#FF8000] text-white text-[9px] font-extrabold flex items-center justify-center tabular-nums">
+                  {pendingCount}
+                </span>
+              )}
+            </div>
+            <span>{lang === 'ar' ? 'الطلبات' : 'Bestellungen'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSection('complaints')}
+            className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+              activeSection === 'complaints' ? 'text-[#FF8000]' : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
+            }`}
+          >
+            <div className="relative">
+              <MessageSquareWarning className="w-5 h-5" />
+              {newComplaintsCount > 0 && (
+                <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[#FF8000] text-white text-[9px] font-extrabold flex items-center justify-center tabular-nums">
+                  {newComplaintsCount}
+                </span>
+              )}
+            </div>
+            <span>{lang === 'ar' ? 'الشكاوي' : 'Meldungen'}</span>
+          </button>
+
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => setActiveSection('supervisors')}
+              className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+                activeSection === 'supervisors'
+                  ? 'text-[#FF8000]'
+                  : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
+              }`}
+            >
+              <Users className="w-5 h-5" />
+              <span>{lang === 'ar' ? 'المشرفون' : 'Team'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setActiveSection('settings')}
+            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+              activeSection === 'settings' ? 'text-[#FF8000]' : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
+            }`}
+          >
+            <Settings className="w-5 h-5" />
+            <span>{lang === 'ar' ? 'الجهاز' : 'Gerät'}</span>
+          </button>
+        </div>
+      </nav>
     </div>
   );
 }
