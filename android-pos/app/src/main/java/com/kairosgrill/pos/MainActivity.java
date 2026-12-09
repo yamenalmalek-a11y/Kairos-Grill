@@ -4,11 +4,14 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.Dialog;
+import android.app.PendingIntent;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -19,6 +22,12 @@ import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.pdf.PdfDocument;
+import android.hardware.usb.UsbConstants;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbDeviceConnection;
+import android.hardware.usb.UsbEndpoint;
+import android.hardware.usb.UsbInterface;
+import android.hardware.usb.UsbManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -80,6 +89,7 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "kairos_pos_prefs";
     private static final String KEY_PRINTER_TARGET = "preferred_printer_target";
     private static final String KEY_LAST_CRASH = "last_crash_trace";
+    private static final String ACTION_USB_PERMISSION = "com.kairosgrill.pos.USB_PERMISSION";
     private static final int MAX_BASE64_PAYLOAD_CHARS = 96000;
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
 
@@ -118,19 +128,68 @@ public class MainActivity extends Activity {
     private String lastPendingPrintText;
     private String lastPendingJobName;
     private boolean isHubVisible = false;
+    private boolean usbReceiverRegistered = false;
+    private volatile byte[] pendingUsbPayload;
+    private volatile boolean pendingUsbReturnToChrome = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService printExecutor = Executors.newSingleThreadExecutor();
+
+    private final BroadcastReceiver usbPermissionReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || !ACTION_USB_PERMISSION.equals(intent.getAction())) {
+                return;
+            }
+            boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+            UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+            final byte[] payload = pendingUsbPayload;
+            final boolean returnToChrome = pendingUsbReturnToChrome;
+            pendingUsbPayload = null;
+            pendingUsbReturnToChrome = false;
+
+            if (granted && device != null && payload != null && payload.length > 0) {
+                printExecutor.execute(() -> {
+                    if (writeBytesToUsbDevice(device, payload)) {
+                        savePrinterTarget(getUsbTargetKey(device));
+                        onEscPosPrintSuccess(
+                            "تمت الطباعة بنجاح عبر USB (" + getUsbDeviceDisplayName(device) + ")",
+                            returnToChrome
+                        );
+                    } else {
+                        updateHubStatus("تم منح إذن USB لكن تعذر إرسال البيانات للطابعة.", true);
+                    }
+                });
+            } else {
+                updateHubStatus("لم يتم منح إذن USB للطابعة.", true);
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         installCrashRecorder();
+        registerUsbPermissionReceiver();
 
         if (handleIncomingPrintIntent(getIntent())) {
             return;
         }
 
         launchMainExperience();
+    }
+
+    private void registerUsbPermissionReceiver() {
+        if (usbReceiverRegistered) return;
+        try {
+            IntentFilter filter = new IntentFilter(ACTION_USB_PERMISSION);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(usbPermissionReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(usbPermissionReceiver, filter);
+            }
+            usbReceiverRegistered = true;
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -499,6 +558,19 @@ public class MainActivity extends Activity {
             portsCard.addView(portBtn);
         }
 
+        List<UsbDevice> usbDevices = findUsbPrinterCandidates();
+        for (final UsbDevice usbDev : usbDevices) {
+            final String usbKey = getUsbTargetKey(usbDev);
+            final String label = getUsbDeviceDisplayName(usbDev);
+            Button usbBtn = makeStyledButton("USB: " + label, "#1C2024", "#38BDF8");
+            usbBtn.setOnClickListener(v -> {
+                savePrinterTarget(usbKey);
+                hubTargetLabel.setText("منفذ الطباعة المحدد: " + label);
+                runNativeTestEscPosPrint(usbKey);
+            });
+            portsCard.addView(usbBtn);
+        }
+
         List<BluetoothDevice> btDevices = findBondedBluetoothDevices();
         for (final BluetoothDevice dev : btDevices) {
             @SuppressLint("MissingPermission")
@@ -513,9 +585,9 @@ public class MainActivity extends Activity {
             portsCard.addView(btBtn);
         }
 
-        if (existingPorts.isEmpty() && btDevices.isEmpty()) {
+        if (existingPorts.isEmpty() && usbDevices.isEmpty() && btDevices.isEmpty()) {
             TextView noneView = new TextView(this);
-            noneView.setText("لم يظهر منفذ /dev مباشر أو طابعة بلوتوث مقترنة — جرّب «اختبار Print Spooler» بالأعلى.");
+            noneView.setText("لم يظهر منفذ /dev أو USB أو بلوتوث — جرّب «اختبار طباعة النظام (Print Spooler)» بالأعلى.");
             noneView.setTextColor(Color.parseColor("#FBBF24"));
             noneView.setTextSize(11);
             noneView.setPadding(0, dp(8), 0, 0);
@@ -583,7 +655,23 @@ public class MainActivity extends Activity {
     ) {
         printExecutor.execute(() -> {
             try {
-                if (preferredTarget != null && preferredTarget.startsWith("bt:")) {
+                if (preferredTarget != null && preferredTarget.startsWith("usb:")) {
+                    UsbDevice targetUsb = findUsbDeviceByTargetKey(preferredTarget);
+                    if (targetUsb != null) {
+                        int usbStatus = tryPrintViaUsbDevice(targetUsb, payload, fromExternalBrowser);
+                        if (usbStatus == 1) {
+                            onEscPosPrintSuccess(
+                                "تمت الطباعة بنجاح عبر USB (" + getUsbDeviceDisplayName(targetUsb) + ")",
+                                fromExternalBrowser
+                            );
+                            return;
+                        }
+                        if (usbStatus == 2) {
+                            updateHubStatus("اضغط «موافق» على نافذة إذن طابعة USB الظاهرة على الشاشة.", false);
+                            return;
+                        }
+                    }
+                } else if (preferredTarget != null && preferredTarget.startsWith("bt:")) {
                     String addr = preferredTarget.substring(3).trim();
                     if (writeBytesToBluetoothDevice(addr, payload)) {
                         onEscPosPrintSuccess("تمت الطباعة بنجاح عبر البلوتوث (" + addr + ")", fromExternalBrowser);
@@ -605,6 +693,23 @@ public class MainActivity extends Activity {
                     }
                 }
 
+                List<UsbDevice> usbCandidates = findUsbPrinterCandidates();
+                for (UsbDevice usbDev : usbCandidates) {
+                    int usbStatus = tryPrintViaUsbDevice(usbDev, payload, fromExternalBrowser);
+                    if (usbStatus == 1) {
+                        savePrinterTarget(getUsbTargetKey(usbDev));
+                        onEscPosPrintSuccess(
+                            "تمت الطباعة بنجاح عبر USB (" + getUsbDeviceDisplayName(usbDev) + ")",
+                            fromExternalBrowser
+                        );
+                        return;
+                    }
+                    if (usbStatus == 2) {
+                        updateHubStatus("اضغط «موافق» على نافذة إذن طابعة USB الظاهرة على الشاشة.", false);
+                        return;
+                    }
+                }
+
                 if (writeBytesToBluetoothDevice(null, payload)) {
                     onEscPosPrintSuccess("تمت الطباعة بنجاح عبر البلوتوث", fromExternalBrowser);
                     return;
@@ -619,7 +724,7 @@ public class MainActivity extends Activity {
                         printPlainTextViaPrintSpooler(fallbackPlainText, jobName);
                     } else {
                         updateHubStatus(
-                            "تعذر العثور على منفذ طابعة مباشر (/dev أو بلوتوث). اضغط «اختبار طباعة النظام (Print Spooler)» أو صوّر تشخيص المنافذ بالأسفل.",
+                            "تعذر العثور على منفذ طابعة مباشر (/dev أو USB أو بلوتوث). اضغط «اختبار طباعة النظام (Print Spooler)» أو صوّر تشخيص المنافذ بالأسفل.",
                             true
                         );
                     }
@@ -779,6 +884,152 @@ public class MainActivity extends Activity {
         return list;
     }
 
+    private String getUsbTargetKey(UsbDevice device) {
+        return String.format(Locale.US, "usb:%04X:%04X", device.getVendorId(), device.getProductId());
+    }
+
+    private String getUsbDeviceDisplayName(UsbDevice device) {
+        String prod = null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try {
+                prod = device.getProductName();
+            } catch (Throwable ignored) {
+            }
+        }
+        String hexId = String.format(Locale.US, "%04X:%04X", device.getVendorId(), device.getProductId());
+        return (prod != null && !prod.trim().isEmpty()) ? prod.trim() + " (" + hexId + ")" : hexId;
+    }
+
+    private UsbEndpoint findBulkOutEndpoint(UsbInterface iface) {
+        for (int i = 0; i < iface.getEndpointCount(); i++) {
+            UsbEndpoint ep = iface.getEndpoint(i);
+            if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK
+                && ep.getDirection() == UsbConstants.USB_DIR_OUT) {
+                return ep;
+            }
+        }
+        return null;
+    }
+
+    private UsbInterface findBestPrinterInterface(UsbDevice device) {
+        UsbInterface cdcOrVendor = null;
+        UsbInterface anyBulkOut = null;
+        for (int i = 0; i < device.getInterfaceCount(); i++) {
+            UsbInterface iface = device.getInterface(i);
+            if (findBulkOutEndpoint(iface) == null) {
+                continue;
+            }
+            int cls = iface.getInterfaceClass();
+            if (cls == UsbConstants.USB_CLASS_PRINTER) {
+                return iface;
+            }
+            if (cls == UsbConstants.USB_CLASS_CDC_DATA || cls == UsbConstants.USB_CLASS_COMM
+                || cls == UsbConstants.USB_CLASS_VENDOR_SPEC) {
+                if (cdcOrVendor == null) cdcOrVendor = iface;
+            }
+            if (anyBulkOut == null) anyBulkOut = iface;
+        }
+        return cdcOrVendor != null ? cdcOrVendor : anyBulkOut;
+    }
+
+    private List<UsbDevice> findUsbPrinterCandidates() {
+        List<UsbDevice> candidates = new ArrayList<>();
+        try {
+            UsbManager usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+            if (usbManager == null) return candidates;
+            for (UsbDevice dev : usbManager.getDeviceList().values()) {
+                if (dev.getDeviceClass() == UsbConstants.USB_CLASS_HUB) continue;
+                if (findBestPrinterInterface(dev) != null) {
+                    candidates.add(dev);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return candidates;
+    }
+
+    private UsbDevice findUsbDeviceByTargetKey(String key) {
+        for (UsbDevice dev : findUsbPrinterCandidates()) {
+            if (getUsbTargetKey(dev).equalsIgnoreCase(key)) {
+                return dev;
+            }
+        }
+        return null;
+    }
+
+    // Returns: 1 = printed, 2 = permission requested, 0 = failed
+    private int tryPrintViaUsbDevice(UsbDevice device, byte[] payload, boolean returnToChrome) {
+        try {
+            UsbManager usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+            if (usbManager == null) return 0;
+            if (!usbManager.hasPermission(device)) {
+                pendingUsbPayload = payload;
+                pendingUsbReturnToChrome = returnToChrome;
+                Intent permIntent = new Intent(ACTION_USB_PERMISSION);
+                permIntent.setPackage(getPackageName());
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    flags |= PendingIntent.FLAG_MUTABLE;
+                }
+                PendingIntent pi = PendingIntent.getBroadcast(this, 0, permIntent, flags);
+                usbManager.requestPermission(device, pi);
+                return 2;
+            }
+            return writeBytesToUsbDevice(device, payload) ? 1 : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private boolean writeBytesToUsbDevice(UsbDevice device, byte[] payload) {
+        UsbManager usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+        if (usbManager == null) return false;
+        UsbInterface iface = findBestPrinterInterface(device);
+        if (iface == null) return false;
+        UsbEndpoint outEp = findBulkOutEndpoint(iface);
+        if (outEp == null) return false;
+
+        UsbDeviceConnection conn = usbManager.openDevice(device);
+        if (conn == null) return false;
+        boolean claimed = false;
+        try {
+            claimed = conn.claimInterface(iface, true);
+            if (!claimed) return false;
+
+            int cls = iface.getInterfaceClass();
+            if (cls == UsbConstants.USB_CLASS_CDC_DATA || cls == UsbConstants.USB_CLASS_COMM) {
+                conn.controlTransfer(0x21, 0x22, 0x03, iface.getId(), null, 0, 1000);
+            }
+
+            int offset = 0;
+            int chunkSize = 4096;
+            while (offset < payload.length) {
+                int len = Math.min(chunkSize, payload.length - offset);
+                byte[] chunk = new byte[len];
+                System.arraycopy(payload, offset, chunk, 0, len);
+                int written = conn.bulkTransfer(outEp, chunk, len, 3000);
+                if (written <= 0) {
+                    return false;
+                }
+                offset += written;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (claimed) {
+                try {
+                    conn.releaseInterface(iface);
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                conn.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private String buildHardwareDiagnosticsSummary(String optionalTechTrace) {
         StringBuilder sb = new StringBuilder();
         sb.append("Model: ").append(Build.MODEL).append(" | Board: ").append(Build.BOARD).append("\n");
@@ -847,6 +1098,26 @@ public class MainActivity extends Activity {
                 }
             }
             if (count == 0) sb.append("none");
+        } catch (Throwable t) {
+            sb.append("err");
+        }
+
+        // All attached USB Host devices
+        sb.append("\nUSB Devices: ");
+        try {
+            UsbManager usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+            if (usbManager == null || usbManager.getDeviceList().isEmpty()) {
+                sb.append("none");
+            } else {
+                int i = 0;
+                for (UsbDevice dev : usbManager.getDeviceList().values()) {
+                    if (i > 0) sb.append(" | ");
+                    sb.append(getUsbDeviceDisplayName(dev))
+                        .append(" [cls=").append(dev.getDeviceClass())
+                        .append(",perm=").append(usbManager.hasPermission(dev)).append("]");
+                    i++;
+                }
+            }
         } catch (Throwable t) {
             sb.append("err");
         }
@@ -1349,6 +1620,15 @@ public class MainActivity extends Activity {
                 } catch (Throwable ignored) {
                 }
                 result.put("discoveredNodes", discoveredNodes);
+
+                JSONArray usbList = new JSONArray();
+                for (UsbDevice dev : findUsbPrinterCandidates()) {
+                    JSONObject item = new JSONObject();
+                    item.put("key", getUsbTargetKey(dev));
+                    item.put("name", getUsbDeviceDisplayName(dev));
+                    usbList.put(item);
+                }
+                result.put("usbDevices", usbList);
             } catch (Throwable ignored) {
             }
             return result.toString();
@@ -1419,6 +1699,13 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (usbReceiverRegistered) {
+            try {
+                unregisterReceiver(usbPermissionReceiver);
+            } catch (Throwable ignored) {
+            }
+            usbReceiverRegistered = false;
+        }
         destroyActivePrintWebView();
         printExecutor.shutdown();
         if (webView != null) {
