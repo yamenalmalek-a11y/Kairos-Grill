@@ -246,6 +246,7 @@ export function AdminDashboard({
   };
 
   const triggerManualSync = () => {
+    setSyncError(null);
     wakeFirestoreConnection();
     setIsSyncRefreshing(true);
     setSyncEpoch((prev) => prev + 1);
@@ -392,6 +393,7 @@ export function AdminDashboard({
     };
 
     const handleOnlineReconnect = () => {
+      setSyncError(null);
       wakeFirestoreConnection();
       setSyncEpoch((prev) => prev + 1);
     };
@@ -490,8 +492,8 @@ export function AdminDashboard({
       (incomingComplaints) => {
         setComplaints(incomingComplaints);
       },
-      (err) => {
-        setSyncError((prev) => prev ?? err.message);
+      () => {
+        // Keep complaints retry silent when orders stream is active
       }
     );
 
@@ -1379,10 +1381,19 @@ export function AdminDashboard({
         )}
 
         {syncError && (
-          <div className="p-3.5 rounded-[12px] bg-red-500/15 border border-red-500/35 text-red-400 text-[12.5px] font-semibold">
-            {lang === 'ar'
-              ? 'تعذر الاتصال بقائمة الطلبات حالياً. اضغط تحديث أو تحقق من الإنترنت.'
-              : 'Verbindung zur Bestellliste fehlgeschlagen. Bitte Sync drücken oder Internet prüfen.'}
+          <div className="p-3.5 rounded-[12px] bg-red-500/15 border border-red-500/35 text-red-400 text-[12.5px] font-semibold flex items-center justify-between gap-3">
+            <span>
+              {lang === 'ar'
+                ? 'تعذر الاتصال بقائمة الطلبات حالياً. اضغط تحديث أو تحقق من الإنترنت.'
+                : 'Verbindung zur Bestellliste fehlgeschlagen. Bitte Sync drücken oder Internet prüfen.'}
+            </span>
+            <button
+              type="button"
+              onClick={triggerManualSync}
+              className="px-3 py-1.5 rounded-[8px] bg-red-500/20 hover:bg-red-500/30 text-white text-[11.5px] font-bold shrink-0 transition-colors"
+            >
+              {lang === 'ar' ? 'إعادة المحاولة' : 'Erneut'}
+            </button>
           </div>
         )}
 

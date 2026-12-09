@@ -15,6 +15,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Message;
+import android.os.RemoteException;
 import android.util.Base64;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -30,6 +31,7 @@ import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
 
+import com.iposprinter.iposprinterservice.IPosPrinterCallback;
 import com.iposprinter.iposprinterservice.IPosPrinterService;
 
 import java.util.concurrent.ExecutorService;
@@ -42,10 +44,22 @@ public class MainActivity extends AppCompatActivity {
     private static final String Q2_PRINTER_ACTION = "com.iposprinter.iposprinterservice.IPosPrintService";
 
     private WebView webView;
-    private IPosPrinterService iPosPrinterService;
-    private boolean isServiceBound = false;
+    private volatile IPosPrinterService iPosPrinterService;
+    private volatile boolean isServiceBound = false;
     private final ExecutorService printerExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private final IPosPrinterCallback printerCallback = new IPosPrinterCallback.Stub() {
+        @Override
+        public void onRunResult(boolean isSuccess) throws RemoteException {
+            // Async execution acknowledgment from Q2 printer service
+        }
+
+        @Override
+        public void onReturnString(String result) throws RemoteException {
+            // Optional status payload from Q2 printer service
+        }
+    };
 
     private final ServiceConnection serviceConnection = new ServiceConnection() {
         @Override
@@ -116,6 +130,7 @@ public class MainActivity extends AppCompatActivity {
         settings.setSupportMultipleWindows(enableMultiWindow);
         settings.setLoadWithOverviewMode(true);
         settings.setUseWideViewPort(true);
+        settings.setMediaPlaybackRequiresUserGesture(false);
 
         // إزالة علامة WebView لمنع حظر تسجيل دخول Google داخل الغلاف
         String defaultUa = settings.getUserAgentString();
@@ -140,18 +155,18 @@ public class MainActivity extends AppCompatActivity {
 
             boolean bound = bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE);
             if (!bound) {
-                Toast.makeText(
-                    this,
+                mainHandler.post(() -> Toast.makeText(
+                    MainActivity.this,
                     "فشل الاتصال بالطابعة: خدمة com.iposprinter.iposprinterservice غير متوفرة على هذا الجهاز",
                     Toast.LENGTH_LONG
-                ).show();
+                ).show());
             }
         } catch (Exception e) {
-            Toast.makeText(
-                this,
+            mainHandler.post(() -> Toast.makeText(
+                MainActivity.this,
                 "فشل الاتصال بالطابعة: " + e.getMessage(),
                 Toast.LENGTH_LONG
-            ).show();
+            ).show());
         }
     }
 
@@ -202,6 +217,14 @@ public class MainActivity extends AppCompatActivity {
 
             popupWebView.setWebViewClient(new WebViewClient() {
                 @Override
+                public boolean shouldOverrideUrlLoading(WebView wv, WebResourceRequest request) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request != null && request.getUrl() != null) {
+                        return handleExternalSchemes(request.getUrl().toString());
+                    }
+                    return false;
+                }
+
+                @Override
                 public boolean shouldOverrideUrlLoading(WebView wv, String url) {
                     return handleExternalSchemes(url);
                 }
@@ -210,8 +233,9 @@ public class MainActivity extends AppCompatActivity {
             popupWebView.setWebChromeClient(new WebChromeClient() {
                 @Override
                 public void onCloseWindow(WebView window) {
-                    popupDialog.dismiss();
-                    popupWebView.destroy();
+                    if (popupDialog.isShowing()) {
+                        popupDialog.dismiss();
+                    }
                 }
             });
 
@@ -222,6 +246,12 @@ public class MainActivity extends AppCompatActivity {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
             );
+            if (popupDialog.getWindow() != null) {
+                popupDialog.getWindow().setLayout(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                );
+            }
             popupDialog.setOnDismissListener(d -> popupWebView.destroy());
             popupDialog.show();
 
@@ -232,11 +262,37 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private boolean checkPrinterReadyOrNotify(IPosPrinterService service) {
+        try {
+            int status = service.getPrinterStatus();
+            if (status == 1) {
+                mainHandler.post(() ->
+                    Toast.makeText(MainActivity.this, "الطابعة بدون ورق! ضع رول ورق ثم أعد المحاولة", Toast.LENGTH_LONG).show()
+                );
+                return false;
+            }
+            if (status == 2 || status == 3) {
+                mainHandler.post(() ->
+                    Toast.makeText(MainActivity.this, "حرارة الطابعة مرتفعة، انتظر ثواني ثم حاول مجدداً", Toast.LENGTH_LONG).show()
+                );
+                return false;
+            }
+        } catch (Exception ignored) {
+            // Proceed to print call if status query is unsupported on specific ROM
+        }
+        return true;
+    }
+
     public class PrinterBridge {
 
         @JavascriptInterface
         public boolean isConnected() {
             return iPosPrinterService != null;
+        }
+
+        @JavascriptInterface
+        public void reconnect() {
+            bindQ2PrinterService();
         }
 
         @JavascriptInterface
@@ -246,19 +302,25 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void printText(final String text) {
-            if (iPosPrinterService == null) {
+            final IPosPrinterService service = iPosPrinterService;
+            if (service == null) {
                 mainHandler.post(() ->
                     Toast.makeText(MainActivity.this, "فشل الطباعة: الطابعة غير متصلة", Toast.LENGTH_LONG).show()
                 );
+                bindQ2PrinterService();
                 return;
             }
 
             printerExecutor.execute(() -> {
                 try {
-                    iPosPrinterService.printerInit(null);
-                    iPosPrinterService.printText((text != null ? text : "") + "\n", null);
-                    iPosPrinterService.printerFeedLines(3);
-                    iPosPrinterService.printerPerformPrint(160, null);
+                    if (!checkPrinterReadyOrNotify(service)) {
+                        return;
+                    }
+                    String safeText = (text != null ? text : "").replace("€", "EUR");
+                    service.printerInit(printerCallback);
+                    service.printText(safeText + "\n", printerCallback);
+                    service.printerFeedLines(3);
+                    service.printerPerformPrint(160, printerCallback);
                 } catch (final Exception e) {
                     mainHandler.post(() ->
                         Toast.makeText(MainActivity.this, "خطأ أثناء الطباعة: " + e.getMessage(), Toast.LENGTH_LONG).show()
@@ -269,15 +331,20 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void printBase64(final String base64) {
-            if (iPosPrinterService == null) {
+            final IPosPrinterService service = iPosPrinterService;
+            if (service == null) {
                 mainHandler.post(() ->
                     Toast.makeText(MainActivity.this, "فشل الطباعة: الطابعة غير متصلة", Toast.LENGTH_LONG).show()
                 );
+                bindQ2PrinterService();
                 return;
             }
 
             printerExecutor.execute(() -> {
                 try {
+                    if (!checkPrinterReadyOrNotify(service)) {
+                        return;
+                    }
                     String pureBase64 = base64 != null && base64.contains(",")
                         ? base64.substring(base64.indexOf(",") + 1)
                         : (base64 != null ? base64 : "");
@@ -287,10 +354,10 @@ public class MainActivity extends AppCompatActivity {
                         throw new IllegalArgumentException("Invalid Base64 bitmap");
                     }
 
-                    iPosPrinterService.printerInit(null);
-                    iPosPrinterService.printBitmap(1, 16, bitmap, null);
-                    iPosPrinterService.printerFeedLines(3);
-                    iPosPrinterService.printerPerformPrint(160, null);
+                    service.printerInit(printerCallback);
+                    service.printBitmap(1, 16, bitmap, printerCallback);
+                    service.printerFeedLines(3);
+                    service.printerPerformPrint(160, printerCallback);
                 } catch (final Exception e) {
                     mainHandler.post(() ->
                         Toast.makeText(MainActivity.this, "خطأ في طباعة الصورة: " + e.getMessage(), Toast.LENGTH_LONG).show()

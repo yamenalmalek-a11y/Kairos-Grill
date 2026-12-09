@@ -185,6 +185,7 @@ declare global {
       printBase64?: (base64Image: string) => void;
       printReceiptBase64?: (base64Image: string) => void;
       isConnected?: () => boolean;
+      reconnect?: () => void;
     };
   }
 }
@@ -212,6 +213,12 @@ export function ThermalReceiptModal({
     const bridgePrint =
       window.AndroidPrinter?.printReceipt ?? window.AndroidPrinter?.printText;
     if (window.AndroidPrinter && typeof bridgePrint === 'function') {
+      if (
+        typeof window.AndroidPrinter.isConnected === 'function' &&
+        !window.AndroidPrinter.isConnected()
+      ) {
+        window.AndroidPrinter.reconnect?.();
+      }
       try {
         bridgePrint.call(window.AndroidPrinter, receiptText);
         setPrintHint({
