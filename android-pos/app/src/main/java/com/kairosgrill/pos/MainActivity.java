@@ -2,21 +2,19 @@ package com.kairosgrill.pos;
 
 import android.annotation.SuppressLint;
 import android.app.Dialog;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.ServiceConnection;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
-import android.os.IBinder;
 import android.os.Looper;
 import android.os.Message;
-import android.os.RemoteException;
-import android.util.Base64;
+import android.print.PrintAttributes;
+import android.print.PrintDocumentAdapter;
+import android.print.PrintManager;
+import android.text.TextUtils;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.webkit.CookieManager;
@@ -31,59 +29,16 @@ import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
 
-import com.iposprinter.iposprinterservice.IPosPrinterCallback;
-import com.iposprinter.iposprinterservice.IPosPrinterService;
-
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends AppCompatActivity {
 
     private static final String POS_ADMIN_URL = "https://kairos-grill.vercel.app/admin.html";
-    private static final String Q2_PRINTER_PACKAGE = "com.iposprinter.iposprinterservice";
-    private static final String Q2_PRINTER_ACTION = "com.iposprinter.iposprinterservice.IPosPrintService";
+    private static final String PRINT_SPOOLER_PACKAGE = "com.android.printspooler";
 
     private WebView webView;
-    private volatile IPosPrinterService iPosPrinterService;
-    private volatile boolean isServiceBound = false;
-    private final ExecutorService printerExecutor = Executors.newSingleThreadExecutor();
+    private WebView activePrintWebView;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-
-    private final IPosPrinterCallback printerCallback = new IPosPrinterCallback.Stub() {
-        @Override
-        public void onRunResult(boolean isSuccess) throws RemoteException {
-            // Async execution acknowledgment from Q2 printer service
-        }
-
-        @Override
-        public void onReturnString(String result) throws RemoteException {
-            // Optional status payload from Q2 printer service
-        }
-    };
-
-    private final ServiceConnection serviceConnection = new ServiceConnection() {
-        @Override
-        public void onServiceConnected(ComponentName name, IBinder service) {
-            iPosPrinterService = IPosPrinterService.Stub.asInterface(service);
-            isServiceBound = (iPosPrinterService != null);
-            mainHandler.post(() -> {
-                if (isServiceBound) {
-                    Toast.makeText(MainActivity.this, "الطابعة متصلة بنجاح", Toast.LENGTH_LONG).show();
-                } else {
-                    Toast.makeText(MainActivity.this, "فشل الاتصال بالطابعة: تعذر تهيئة الخدمة", Toast.LENGTH_LONG).show();
-                }
-            });
-        }
-
-        @Override
-        public void onServiceDisconnected(ComponentName name) {
-            iPosPrinterService = null;
-            isServiceBound = false;
-            mainHandler.post(() ->
-                Toast.makeText(MainActivity.this, "فشل الاتصال بالطابعة: انقطع الاتصال بالخدمة", Toast.LENGTH_LONG).show()
-            );
-        }
-    };
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -98,14 +53,14 @@ public class MainActivity extends AppCompatActivity {
         webView.setWebViewClient(new PosWebViewClient());
         webView.setWebChromeClient(new PosWebChromeClient());
 
-        // تعريف جسر AndroidPrinter قبل تحميل رابط الموقع
+        // تعريف جسر AndroidPrinter المرتبط بخدمة Android Print Spooler قبل تحميل الموقع
         webView.addJavascriptInterface(new PrinterBridge(), "AndroidPrinter");
 
         // تحميل رابط لوحة الإدارة المنشور
         webView.loadUrl(POS_ADMIN_URL);
 
-        // الاتصال بخدمة طابعة Jicai JP-Q2 الداخلية
-        bindQ2PrinterService();
+        // التحقق من توفر خدمة Print Spooler على الجهاز
+        verifyPrintSpoolerAvailability();
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -147,27 +102,144 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void bindQ2PrinterService() {
-        try {
-            Intent intent = new Intent();
-            intent.setPackage(Q2_PRINTER_PACKAGE);
-            intent.setAction(Q2_PRINTER_ACTION);
-
-            boolean bound = bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE);
-            if (!bound) {
-                mainHandler.post(() -> Toast.makeText(
-                    MainActivity.this,
-                    "فشل الاتصال بالطابعة: خدمة com.iposprinter.iposprinterservice غير متوفرة على هذا الجهاز",
-                    Toast.LENGTH_LONG
-                ).show());
-            }
-        } catch (Exception e) {
-            mainHandler.post(() -> Toast.makeText(
-                MainActivity.this,
-                "فشل الاتصال بالطابعة: " + e.getMessage(),
-                Toast.LENGTH_LONG
-            ).show());
+    private boolean isPrintManagerReady() {
+        PrintManager printManager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+        if (printManager == null) {
+            return false;
         }
+        try {
+            PackageManager pm = getPackageManager();
+            int enabledState = pm.getApplicationEnabledSetting(PRINT_SPOOLER_PACKAGE);
+            return enabledState != PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                && enabledState != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private void verifyPrintSpoolerAvailability() {
+        mainHandler.post(() -> {
+            if (isPrintManagerReady()) {
+                Toast.makeText(
+                    MainActivity.this,
+                    "الطباعة جاهزة عبر Print Spooler",
+                    Toast.LENGTH_SHORT
+                ).show();
+            } else {
+                Toast.makeText(
+                    MainActivity.this,
+                    "تطبيق Print Spooler معطّل في إعدادات الجهاز، يرجى تفعيله للطباعة",
+                    Toast.LENGTH_LONG
+                ).show();
+            }
+        });
+    }
+
+    private void destroyActivePrintWebView() {
+        if (activePrintWebView != null) {
+            try {
+                activePrintWebView.stopLoading();
+                activePrintWebView.destroy();
+            } catch (Exception ignored) {
+            }
+            activePrintWebView = null;
+        }
+    }
+
+    private PrintAttributes buildThermalPrintAttributes(int paperWidthMm) {
+        PrintAttributes.Builder builder = new PrintAttributes.Builder();
+        int widthMils = paperWidthMm >= 75 ? 3150 : 2283;
+        PrintAttributes.MediaSize mediaSize = new PrintAttributes.MediaSize(
+            paperWidthMm >= 75 ? "KAIROS_ROLL_80MM" : "KAIROS_ROLL_58MM",
+            paperWidthMm >= 75 ? "80mm Thermal Roll" : "58mm Thermal Roll",
+            widthMils,
+            11692
+        );
+        builder.setMediaSize(mediaSize);
+        builder.setMinMargins(PrintAttributes.Margins.NO_MARGINS);
+        builder.setColorMode(PrintAttributes.COLOR_MODE_MONOCHROME);
+        return builder.build();
+    }
+
+    private void printWithPrintSpooler(final WebView sourceWebView, final String jobName, final int paperWidthMm) {
+        if (isFinishing() || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed())) {
+            return;
+        }
+        try {
+            PrintManager printManager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+            if (printManager == null) {
+                Toast.makeText(
+                    MainActivity.this,
+                    "تعذر الوصول إلى خدمة Print Spooler على هذا الجهاز",
+                    Toast.LENGTH_LONG
+                ).show();
+                return;
+            }
+            String safeJobName = (jobName != null && !jobName.trim().isEmpty())
+                ? jobName.trim()
+                : "Kairos_Grill_Receipt";
+            PrintDocumentAdapter adapter;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                adapter = sourceWebView.createPrintDocumentAdapter(safeJobName);
+            } else {
+                adapter = sourceWebView.createPrintDocumentAdapter();
+            }
+            printManager.print(safeJobName, adapter, buildThermalPrintAttributes(paperWidthMm));
+        } catch (Exception e) {
+            Toast.makeText(
+                MainActivity.this,
+                "خطأ في Print Spooler: " + e.getMessage(),
+                Toast.LENGTH_LONG
+            ).show();
+        }
+    }
+
+    private void launchHtmlPrintJob(final String htmlDocument, final String jobName, final int paperWidthMm) {
+        mainHandler.post(() -> {
+            if (isFinishing() || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed())) {
+                return;
+            }
+            destroyActivePrintWebView();
+
+            final WebView receiptWebView = new WebView(MainActivity.this);
+            receiptWebView.getSettings().setJavaScriptEnabled(false);
+            receiptWebView.getSettings().setDefaultTextEncodingName("UTF-8");
+            activePrintWebView = receiptWebView;
+
+            final AtomicBoolean printDispatched = new AtomicBoolean(false);
+            receiptWebView.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    if (!printDispatched.compareAndSet(false, true)) {
+                        return;
+                    }
+                    mainHandler.postDelayed(() -> {
+                        if (activePrintWebView == receiptWebView) {
+                            printWithPrintSpooler(receiptWebView, jobName, paperWidthMm);
+                        }
+                    }, 150);
+                }
+            });
+
+            receiptWebView.loadDataWithBaseURL(
+                "https://kairos-grill.vercel.app/",
+                htmlDocument,
+                "text/html",
+                "UTF-8",
+                null
+            );
+        });
+    }
+
+    private String wrapPlainTextAsReceiptHtml(String text, int paperWidthMm) {
+        String escaped = TextUtils.htmlEncode(text != null ? text : "");
+        int widthMm = paperWidthMm >= 75 ? 74 : 54;
+        return "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
+            + "<style>"
+            + "@page { size: " + (paperWidthMm >= 75 ? "80mm" : "58mm") + " auto; margin: 2mm; }"
+            + "body { margin: 0; padding: 3mm 2mm; background: #fff; color: #000; font-family: monospace; }"
+            + "pre { margin: 0; width: " + widthMm + "mm; white-space: pre-wrap; word-break: break-word; font-size: 11px; line-height: 1.35; font-weight: 700; }"
+            + "</style></head><body><pre>" + escaped + "</pre></body></html>";
     }
 
     private boolean handleExternalSchemes(String url) {
@@ -203,6 +275,18 @@ public class MainActivity extends AppCompatActivity {
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, String url) {
             return handleExternalSchemes(url);
+        }
+
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            super.onPageFinished(view, url);
+            // توجيه استدعاءات window.print() داخل WebView تلقائياً إلى Android Print Spooler
+            String printPolyfill = "(function(){ window.print = function(){ if (window.AndroidPrinter && window.AndroidPrinter.printCurrentPage) { window.AndroidPrinter.printCurrentPage(); } }; })();";
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                view.evaluateJavascript(printPolyfill, null);
+            } else {
+                view.loadUrl("javascript:" + printPolyfill);
+            }
         }
     }
 
@@ -262,37 +346,30 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private boolean checkPrinterReadyOrNotify(IPosPrinterService service) {
-        try {
-            int status = service.getPrinterStatus();
-            if (status == 1) {
-                mainHandler.post(() ->
-                    Toast.makeText(MainActivity.this, "الطابعة بدون ورق! ضع رول ورق ثم أعد المحاولة", Toast.LENGTH_LONG).show()
-                );
-                return false;
-            }
-            if (status == 2 || status == 3) {
-                mainHandler.post(() ->
-                    Toast.makeText(MainActivity.this, "حرارة الطابعة مرتفعة، انتظر ثواني ثم حاول مجدداً", Toast.LENGTH_LONG).show()
-                );
-                return false;
-            }
-        } catch (Exception ignored) {
-            // Proceed to print call if status query is unsupported on specific ROM
-        }
-        return true;
-    }
-
     public class PrinterBridge {
 
         @JavascriptInterface
         public boolean isConnected() {
-            return iPosPrinterService != null;
+            return isPrintManagerReady();
+        }
+
+        @JavascriptInterface
+        public String getPrinterType() {
+            return "print_spooler";
         }
 
         @JavascriptInterface
         public void reconnect() {
-            bindQ2PrinterService();
+            verifyPrintSpoolerAvailability();
+        }
+
+        @JavascriptInterface
+        public void printHtml(String htmlDocument, String jobName, int paperWidthMm) {
+            if (htmlDocument == null || htmlDocument.trim().isEmpty()) {
+                printCurrentPage();
+                return;
+            }
+            launchHtmlPrintJob(htmlDocument, jobName, paperWidthMm > 0 ? paperWidthMm : 58);
         }
 
         @JavascriptInterface
@@ -301,87 +378,43 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
-        public void printText(final String text) {
-            final IPosPrinterService service = iPosPrinterService;
-            if (service == null) {
-                mainHandler.post(() ->
-                    Toast.makeText(MainActivity.this, "فشل الطباعة: الطابعة غير متصلة", Toast.LENGTH_LONG).show()
-                );
-                bindQ2PrinterService();
-                return;
-            }
-
-            printerExecutor.execute(() -> {
-                try {
-                    if (!checkPrinterReadyOrNotify(service)) {
-                        return;
-                    }
-                    String safeText = (text != null ? text : "").replace("€", "EUR");
-                    service.printerInit(printerCallback);
-                    service.printText(safeText + "\n", printerCallback);
-                    service.printerFeedLines(3);
-                    service.printerPerformPrint(160, printerCallback);
-                } catch (final Exception e) {
-                    mainHandler.post(() ->
-                        Toast.makeText(MainActivity.this, "خطأ أثناء الطباعة: " + e.getMessage(), Toast.LENGTH_LONG).show()
-                    );
-                }
-            });
+        public void printText(String text) {
+            String html = wrapPlainTextAsReceiptHtml(text, 58);
+            launchHtmlPrintJob(html, "Kairos_Receipt", 58);
         }
 
         @JavascriptInterface
-        public void printBase64(final String base64) {
-            final IPosPrinterService service = iPosPrinterService;
-            if (service == null) {
-                mainHandler.post(() ->
-                    Toast.makeText(MainActivity.this, "فشل الطباعة: الطابعة غير متصلة", Toast.LENGTH_LONG).show()
-                );
-                bindQ2PrinterService();
-                return;
-            }
-
-            printerExecutor.execute(() -> {
-                try {
-                    if (!checkPrinterReadyOrNotify(service)) {
-                        return;
-                    }
-                    String pureBase64 = base64 != null && base64.contains(",")
-                        ? base64.substring(base64.indexOf(",") + 1)
-                        : (base64 != null ? base64 : "");
-                    byte[] decoded = Base64.decode(pureBase64, Base64.DEFAULT);
-                    Bitmap bitmap = BitmapFactory.decodeByteArray(decoded, 0, decoded.length);
-                    if (bitmap == null) {
-                        throw new IllegalArgumentException("Invalid Base64 bitmap");
-                    }
-
-                    service.printerInit(printerCallback);
-                    service.printBitmap(1, 16, bitmap, printerCallback);
-                    service.printerFeedLines(3);
-                    service.printerPerformPrint(160, printerCallback);
-                } catch (final Exception e) {
-                    mainHandler.post(() ->
-                        Toast.makeText(MainActivity.this, "خطأ في طباعة الصورة: " + e.getMessage(), Toast.LENGTH_LONG).show()
-                    );
-                }
-            });
+        public void printBase64(String base64) {
+            String pureBase64 = base64 != null && base64.contains(",")
+                ? base64.substring(base64.indexOf(",") + 1)
+                : (base64 != null ? base64 : "");
+            String cleanBase64 = pureBase64.replaceAll("[^A-Za-z0-9+/=]", "");
+            String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
+                + "<style>@page{size:58mm auto;margin:0;}body{margin:0;padding:0;background:#fff;}"
+                + "img{display:block;width:100%;height:auto;}</style></head><body>"
+                + "<img src='data:image/png;base64," + cleanBase64 + "' alt='Receipt'/>"
+                + "</body></html>";
+            launchHtmlPrintJob(html, "Kairos_Receipt_Image", 58);
         }
 
         @JavascriptInterface
         public void printReceiptBase64(String base64) {
             printBase64(base64);
         }
+
+        @JavascriptInterface
+        public void printCurrentPage() {
+            mainHandler.post(() -> {
+                if (webView != null) {
+                    printWithPrintSpooler(webView, "Kairos_Grill_Receipt", 58);
+                }
+            });
+        }
     }
 
     @Override
     protected void onDestroy() {
-        if (isServiceBound) {
-            try {
-                unbindService(serviceConnection);
-            } catch (Exception ignored) {
-            }
-            isServiceBound = false;
-        }
-        printerExecutor.shutdown();
+        destroyActivePrintWebView();
         if (webView != null) {
             webView.destroy();
         }

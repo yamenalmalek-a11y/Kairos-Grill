@@ -2,4 +2,4 @@
 -keepclassmembers class com.kairosgrill.pos.MainActivity$PrinterBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
--keep class com.iposprinter.iposprinterservice.** { *; }
+

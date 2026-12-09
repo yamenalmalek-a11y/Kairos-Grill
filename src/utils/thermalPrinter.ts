@@ -240,3 +240,259 @@ export function buildRawBtEscPosUri(
   const base64 = btoa(binary);
   return `rawbt:base64,${base64}`;
 }
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function buildThermalReceiptHtml(
+  order: OrderRecord,
+  paperWidth: ReceiptPaperWidth = '58mm',
+  qrSvg = ''
+): string {
+  const sheetWidth = paperWidth === '58mm' ? '54mm' : '74mm';
+  const pageWidth = paperWidth === '58mm' ? '58mm' : '80mm';
+  const isPaid = order.paymentMethod === 'payment_link';
+  const payText = isPaid ? 'BEZAHLT (ONLINE)' : 'BARZAHLUNG';
+  const modeText = order.orderMode === 'pickup' ? 'ABHOLUNG' : 'LIEFERUNG';
+  const dateStr = getReceiptOrderDate(order);
+
+  const itemsHtml = order.items
+    .map((item) => {
+      const label = `${item.qty}x ${item.itemNumber ? `#${item.itemNumber} ` : ''}${item.nameDe}`;
+      const price = formatEuro(item.unitPrice * item.qty);
+      const variantHtml = item.variantLabel
+        ? `<div class="variant">+ ${escapeHtml(item.variantLabel)}</div>`
+        : '';
+      return `
+        <div class="item">
+          <div class="item-row">
+            <span class="item-name">${escapeHtml(label)}</span>
+            <span class="item-price">${escapeHtml(price)}</span>
+          </div>
+          ${variantHtml}
+        </div>
+      `;
+    })
+    .join('');
+
+  const notesHtml =
+    order.notes && order.notes.trim().length > 0
+      ? `
+        <div class="notes-box">
+          <div class="notes-title">HINWEIS / NOTIZ:</div>
+          <div class="notes-body">${escapeHtml(order.notes.trim())}</div>
+        </div>
+      `
+      : '';
+
+  const foodTaxHtml =
+    order.foodTax > 0
+      ? `<div class="tot-row"><span>MwSt 7%:</span><span>+${escapeHtml(formatEuro(order.foodTax))}</span></div>`
+      : '';
+  const drinksTaxHtml =
+    order.drinksTax > 0
+      ? `<div class="tot-row"><span>MwSt 19%:</span><span>+${escapeHtml(formatEuro(order.drinksTax))}</span></div>`
+      : '';
+
+  const safeQrHtml =
+    qrSvg && qrSvg.trim().startsWith('<svg')
+      ? `
+        <div class="qr-wrap">
+          <div class="qr-box">${qrSvg}</div>
+          <div class="qr-caption">${
+            order.orderMode === 'delivery'
+              ? 'QR: Navi / Adresse scannen'
+              : 'QR: Kontakt / Bestellung'
+          }</div>
+        </div>
+      `
+      : '';
+
+  return `<!DOCTYPE html>
+<html lang="de" dir="ltr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  @page { size: ${pageWidth} auto; margin: 1.5mm; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+    color: #000000;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .sheet {
+    width: ${sheetWidth};
+    margin: 0 auto;
+    padding: 2mm 1.5mm;
+    line-height: 1.3;
+  }
+  .header {
+    text-align: center;
+    padding-bottom: 6px;
+    border-bottom: 2px solid #000;
+  }
+  .brand {
+    font-size: 18px;
+    font-weight: 900;
+    text-transform: uppercase;
+    letter-spacing: -0.3px;
+  }
+  .meta {
+    font-size: 10px;
+    font-weight: 700;
+    margin-top: 2px;
+  }
+  .order-box {
+    text-align: center;
+    padding: 6px 0;
+    border-bottom: 1px dashed #000;
+  }
+  .order-mode {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+  }
+  .order-num {
+    font-size: 21px;
+    font-weight: 900;
+    margin: 3px 0;
+  }
+  .pay-badge {
+    background: #000;
+    color: #fff;
+    padding: 4px 6px;
+    font-size: 11px;
+    font-weight: 900;
+    text-transform: uppercase;
+  }
+  .cust-box {
+    padding: 6px 0;
+    border-bottom: 1px dashed #000;
+    font-size: 11px;
+  }
+  .cust-name { font-size: 12px; font-weight: 900; }
+  .cust-line { font-weight: 700; word-break: break-word; margin-top: 1px; }
+  .items-box {
+    padding: 6px 0;
+    border-bottom: 1px dashed #000;
+    font-size: 11px;
+  }
+  .item { margin-bottom: 5px; }
+  .item:last-child { margin-bottom: 0; }
+  .item-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 6px;
+    font-weight: 700;
+  }
+  .item-name { word-break: break-word; }
+  .item-price { white-space: nowrap; }
+  .variant { padding-left: 10px; font-size: 10px; font-weight: 600; }
+  .notes-box {
+    margin: 6px 0;
+    border: 2px solid #000;
+    padding: 5px;
+    font-size: 11px;
+  }
+  .notes-title { font-size: 10px; font-weight: 900; text-transform: uppercase; }
+  .notes-body { font-weight: 700; word-break: break-word; }
+  .totals-box {
+    padding: 6px 0;
+    border-bottom: 2px solid #000;
+    font-size: 11px;
+  }
+  .tot-row {
+    display: flex;
+    justify-content: space-between;
+    margin-bottom: 2px;
+  }
+  .grand-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    padding-top: 5px;
+    margin-top: 4px;
+    border-top: 1px solid #000;
+    font-size: 15px;
+    font-weight: 900;
+  }
+  .qr-wrap {
+    padding-top: 8px;
+    text-align: center;
+  }
+  .qr-box {
+    width: 25mm;
+    height: 25mm;
+    margin: 0 auto;
+  }
+  .qr-box svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .qr-caption {
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    margin-top: 3px;
+  }
+  .footer {
+    padding-top: 6px;
+    margin-top: 6px;
+    border-top: 1px dashed #000;
+    text-align: center;
+    font-size: 10px;
+    font-weight: 700;
+  }
+</style>
+</head>
+<body>
+  <div class="sheet">
+    <div class="header">
+      <div class="brand">${escapeHtml(KAIROS_INFO.brandName)}</div>
+      <div class="meta">${escapeHtml(KAIROS_INFO.address)}</div>
+      <div class="meta">Tel: ${escapeHtml(KAIROS_INFO.phoneDisplay)}</div>
+    </div>
+    <div class="order-box">
+      <div class="order-mode">${escapeHtml(modeText)} · ${escapeHtml(dateStr)}</div>
+      <div class="order-num">#${escapeHtml(order.orderNumber)}</div>
+      <div class="pay-badge">${escapeHtml(payText)}</div>
+    </div>
+    <div class="cust-box">
+      <div class="cust-name">${escapeHtml(order.customerName)}</div>
+      <div class="cust-line">Tel: ${escapeHtml(order.customerPhone)}</div>
+      <div class="cust-line">${escapeHtml(order.address)}</div>
+    </div>
+    <div class="items-box">
+      ${itemsHtml}
+    </div>
+    ${notesHtml}
+    <div class="totals-box">
+      <div class="tot-row"><span>Netto:</span><span>${escapeHtml(formatEuro(order.subtotal))}</span></div>
+      ${foodTaxHtml}
+      ${drinksTaxHtml}
+      <div class="tot-row"><span>Lieferung:</span><span>${escapeHtml(formatEuro(order.deliveryFee))}</span></div>
+      <div class="grand-row"><span>GESAMT</span><span>${escapeHtml(formatEuro(order.total))}</span></div>
+    </div>
+    ${safeQrHtml}
+    <div class="footer">
+      <div>Vielen Dank für Ihre Bestellung!</div>
+      <div>${escapeHtml(KAIROS_INFO.brandName)} · Rostock</div>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+

@@ -6,6 +6,7 @@ import { OrderRecord } from '@/src/services/kairosFirebase';
 import {
   ReceiptPaperWidth,
   buildRawBtEscPosUri,
+  buildThermalReceiptHtml,
   buildThermalReceiptText,
   getReceiptOrderDate,
   getReceiptQrTarget,
@@ -180,10 +181,13 @@ interface ThermalReceiptModalProps {
 declare global {
   interface Window {
     AndroidPrinter?: {
+      printHtml?: (htmlDocument: string, jobName: string, paperWidthMm: number) => void;
       printReceipt?: (receiptText: string) => void;
       printText?: (receiptText: string) => void;
       printBase64?: (base64Image: string) => void;
       printReceiptBase64?: (base64Image: string) => void;
+      printCurrentPage?: () => void;
+      getPrinterType?: () => string;
       isConnected?: () => boolean;
       reconnect?: () => void;
     };
@@ -201,55 +205,71 @@ export function ThermalReceiptModal({
   const [printHint, setPrintHint] = useState<{ text: string; isError?: boolean } | null>(null);
   const rawBtUri = buildRawBtEscPosUri(order, paperWidth);
   const receiptText = buildThermalReceiptText(order, paperWidth);
-  const androidBridgeFn =
-    typeof window !== 'undefined' && window.AndroidPrinter
-      ? window.AndroidPrinter.printReceipt ?? window.AndroidPrinter.printText
-      : undefined;
-  const hasAndroidPrinter = typeof androidBridgeFn === 'function';
+  const hasAndroidPrinter =
+    typeof window !== 'undefined' &&
+    Boolean(
+      window.AndroidPrinter?.printHtml ||
+        window.AndroidPrinter?.printReceipt ||
+        window.AndroidPrinter?.printText
+    );
 
-  const handleDirectDevicePrint = () => {
+  const handleDirectDevicePrint = async () => {
     setPrintHint(null);
 
-    const bridgePrint =
-      window.AndroidPrinter?.printReceipt ?? window.AndroidPrinter?.printText;
-    if (window.AndroidPrinter && typeof bridgePrint === 'function') {
-      if (
-        typeof window.AndroidPrinter.isConnected === 'function' &&
-        !window.AndroidPrinter.isConnected()
-      ) {
-        window.AndroidPrinter.reconnect?.();
-      }
+    const printer = window.AndroidPrinter;
+    if (printer && typeof printer.printHtml === 'function') {
       try {
-        bridgePrint.call(window.AndroidPrinter, receiptText);
+        let qrSvg = '';
+        try {
+          qrSvg = await QRCode.toString(getReceiptQrTarget(order), {
+            type: 'svg',
+            margin: 1,
+            width: paperWidth === '58mm' ? 120 : 140,
+            color: { dark: '#000000', light: '#ffffff' },
+          });
+        } catch {
+          qrSvg = '';
+        }
+        const widthMm = paperWidth === '80mm' ? 80 : 58;
+        const htmlDoc = buildThermalReceiptHtml(order, paperWidth, qrSvg);
+        printer.printHtml(htmlDoc, `Kairos_${order.orderNumber}`, widthMm);
         setPrintHint({
           text:
             lang === 'ar'
-              ? 'تم إرسال الفاتورة مباشرة إلى طابعة الجهاز (AndroidPrinter).'
-              : 'Druckauftrag direkt an AndroidPrinter (Q2) gesendet.',
+              ? 'تم فتح خدمة Print Spooler بالنظام لطباعة الفاتورة.'
+              : 'Systemdruck (Print Spooler) für den Kassenbon geöffnet.',
         });
       } catch {
         setPrintHint({
           text:
             lang === 'ar'
-              ? 'تعذر تنفيذ الطباعة عبر AndroidPrinter. تأكد من اتصال خدمة الطابعة في الأندرويد.'
-              : 'Fehler beim Aufruf von AndroidPrinter. Druckerdienst prüfen.',
+              ? 'تعذر فتح خدمة Print Spooler على الجهاز.'
+              : 'Print Spooler konnte nicht geöffnet werden.',
           isError: true,
         });
       }
       return;
     }
 
-    const isAndroidWebView =
-      typeof navigator !== 'undefined' && /;\s*wv\)/i.test(navigator.userAgent);
-
-    if (isAndroidWebView) {
-      setPrintHint({
-        text:
-          lang === 'ar'
-            ? 'التطبيق لا يرى جسر الأندرويد (window.AndroidPrinter غير متصل)! تأكد من إضافة addJavascriptInterface في MainActivity.'
-            : 'AndroidPrinter-Brücke (window.AndroidPrinter) nicht gefunden. Bitte addJavascriptInterface prüfen.',
-        isError: true,
-      });
+    const bridgePrint = printer?.printReceipt ?? printer?.printText;
+    if (printer && typeof bridgePrint === 'function') {
+      try {
+        bridgePrint.call(printer, receiptText);
+        setPrintHint({
+          text:
+            lang === 'ar'
+              ? 'تم إرسال الفاتورة إلى Print Spooler.'
+              : 'Druckauftrag an Print Spooler gesendet.',
+        });
+      } catch {
+        setPrintHint({
+          text:
+            lang === 'ar'
+              ? 'تعذر تنفيذ الطباعة عبر خدمة النظام.'
+              : 'Druckfehler in der Android-App.',
+          isError: true,
+        });
+      }
       return;
     }
 
@@ -257,8 +277,8 @@ export function ThermalReceiptModal({
       setPrintHint({
         text:
           lang === 'ar'
-            ? 'هذا المتصفح لا يدعم الطباعة المباشرة. استخدم تطبيق الأندرويد أو RawBT.'
-            : 'Dieser Browser unterstützt kein direktes Drucken. Bitte Android-App oder RawBT nutzen.',
+            ? 'هذا المتصفح لا يدعم الطباعة المباشرة. استخدم تطبيق Kairos Admin أو RawBT.'
+            : 'Dieser Browser unterstützt kein direktes Drucken. Bitte Kairos Admin App oder RawBT nutzen.',
         isError: true,
       });
       return;
@@ -277,9 +297,9 @@ export function ThermalReceiptModal({
         setPrintHint({
           text:
             lang === 'ar'
-              ? 'التطبيق لا يعمل داخل غلاف الأندرويد (AndroidPrinter غير موجود)، ولم تفتح نافذة طابعة المتصفح. ثبّت RawBT أو افتحه داخل غلاف Q2.'
-              : 'Kein AndroidPrinter erkannt und kein Systemdruckdialog verfügbar. Bitte in der Q2-App öffnen oder RawBT nutzen.',
-          isError: true,
+              ? 'إذا لم تفتح نافذة Print Spooler في هذا المتصفح، افتح لوحة الإدارة من تطبيق Kairos Admin أو استخدم زر RawBT.'
+              : 'Falls sich der Print Spooler im Browser nicht öffnet, bitte die Kairos Admin App oder RawBT verwenden.',
+          isError: false,
         });
       }
     }, 1100);
@@ -349,11 +369,11 @@ export function ThermalReceiptModal({
             <p className="text-[11px] text-[#A3ACB3]">
               {hasAndroidPrinter
                 ? lang === 'ar'
-                  ? 'متصل بطابعة جهاز الأندرويد (Q2 / AndroidPrinter)'
-                  : 'Mit AndroidPrinter (Q2 POS) verbunden'
+                  ? 'جاهز للطباعة عبر نظام Print Spooler'
+                  : 'Bereit für Android Print Spooler'
                 : lang === 'ar'
-                  ? 'مقاس حراري جاهز لأجهزة Q2 / Sunmi (58mm)'
-                  : 'Thermodruck-Format für Q2 / Sunmi POS'}
+                  ? 'مقاس حراري جاهز للطباعة عبر Print Spooler (58mm)'
+                  : 'Thermodruck-Format für Print Spooler (58mm)'}
             </p>
           </div>
           <button
@@ -428,10 +448,10 @@ export function ThermalReceiptModal({
               <span>
                 {hasAndroidPrinter
                   ? lang === 'ar'
-                    ? 'طباعة مباشرة (Q2)'
-                    : 'Direkt drucken (Q2)'
+                    ? 'طباعة (Print Spooler)'
+                    : 'Drucken (Print Spooler)'
                   : lang === 'ar'
-                    ? 'طباعة الآن (طابعة الجهاز)'
+                    ? 'طباعة الآن (Print Spooler)'
                     : 'Jetzt drucken (58mm)'}
               </span>
             </button>
@@ -483,11 +503,11 @@ export function ThermalReceiptModal({
           <p className="text-[11px] text-[#A3ACB3] text-center leading-relaxed">
             {hasAndroidPrinter
               ? lang === 'ar'
-                ? 'تم اكتشاف غلاف الأندرويد (AndroidPrinter) — اضغط «طباعة مباشرة (Q2)» لطباعة الفاتورة فوراً.'
-                : 'AndroidPrinter-Brücke aktiv — „Direkt drucken (Q2)“ startet den Druck sofort.'
+                ? 'تم ربط التطبيق بخدمة Print Spooler — اضغط «طباعة (Print Spooler)» واختر طابعة الجهاز أو حفظ PDF.'
+                : 'Mit Print Spooler verbunden — „Drucken (Print Spooler)“ öffnet den Systemdruckdialog.'
               : lang === 'ar'
-                ? 'للطابعة الداخلية في أجهزة Q2 / Sunmi: افتح التطبيق من غلاف الأندرويد المربوط بـ AndroidPrinter أو استخدم RawBT.'
-                : 'Für Q2 / Sunmi POS: Über die Android-Wrapper-App (AndroidPrinter) oder RawBT direkt drucken.'}
+                ? 'عند الضغط على طباعة سيتم استدعاء Print Spooler في الجهاز (أو استخدم RawBT / مشاركة النص إذا لزم).'
+                : 'Öffnet den Systemdruck (Print Spooler) im 58mm/80mm Bon-Format.'}
           </p>
         </div>
       </div>
