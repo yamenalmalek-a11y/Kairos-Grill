@@ -2,14 +2,17 @@ package com.kairosgrill.pos;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.Activity;
 import android.app.Dialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -21,6 +24,8 @@ import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
 import android.text.TextUtils;
 import android.util.Base64;
+import android.util.Log;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -31,11 +36,12 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
-
-import androidx.activity.OnBackPressedCallback;
-import androidx.appcompat.app.AppCompatActivity;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -51,10 +57,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-public class MainActivity extends AppCompatActivity {
+public class MainActivity extends Activity {
 
     private static final String POS_ADMIN_URL = "https://kairos-grill.vercel.app/admin.html";
     private static final String PRINT_SPOOLER_PACKAGE = "com.android.printspooler";
+    private static final String CRASH_PREFS = "kairos_crash_prefs";
+    private static final String CRASH_KEY = "last_crash_trace";
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
 
     // Hardcoded safe serial / USB printer device paths for Qualcomm msm8909 / Quectel SC20 POS terminals
@@ -84,11 +92,62 @@ public class MainActivity extends AppCompatActivity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService printExecutor = Executors.newSingleThreadExecutor();
 
-    @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        installCrashRecorder();
 
+        try {
+            String previousCrash = consumePreviousCrash();
+            if (previousCrash != null) {
+                showDiagnosticScreen(
+                    "تم رصد خطأ سابق في التشغيل",
+                    previousCrash,
+                    true
+                );
+                return;
+            }
+            initializePosWebView();
+        } catch (Throwable t) {
+            showDiagnosticScreen(
+                "تعذر تشغيل واجهة WebView على هذا الجهاز",
+                Log.getStackTraceString(t),
+                false
+            );
+        }
+    }
+
+    private void installCrashRecorder() {
+        final Thread.UncaughtExceptionHandler previousHandler = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
+            try {
+                SharedPreferences prefs = getSharedPreferences(CRASH_PREFS, MODE_PRIVATE);
+                prefs.edit()
+                    .putString(CRASH_KEY, thread.getName() + ": " + Log.getStackTraceString(throwable))
+                    .commit();
+            } catch (Exception ignored) {
+            }
+            if (previousHandler != null) {
+                previousHandler.uncaughtException(thread, throwable);
+            }
+        });
+    }
+
+    private String consumePreviousCrash() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(CRASH_PREFS, MODE_PRIVATE);
+            String trace = prefs.getString(CRASH_KEY, null);
+            if (trace != null && !trace.trim().isEmpty()) {
+                prefs.edit().remove(CRASH_KEY).apply();
+                return trace;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private void initializePosWebView() {
         rootContainer = new FrameLayout(this);
         webView = new WebView(this);
         rootContainer.addView(
@@ -113,18 +172,74 @@ public class MainActivity extends AppCompatActivity {
 
         // التحقق من توفر Print Spooler أو طابعة التابلت عند التشغيل
         verifyPrintSpoolerAvailability();
+    }
 
-        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
-            @Override
-            public void handleOnBackPressed() {
-                if (webView != null && webView.canGoBack()) {
-                    webView.goBack();
-                } else {
-                    setEnabled(false);
-                    getOnBackPressedDispatcher().onBackPressed();
+    private void showDiagnosticScreen(String title, String details, boolean allowRetry) {
+        ScrollView scrollView = new ScrollView(this);
+        scrollView.setBackgroundColor(Color.parseColor("#0B0D0F"));
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(36, 48, 36, 48);
+
+        TextView titleView = new TextView(this);
+        titleView.setText(title);
+        titleView.setTextColor(Color.parseColor("#FF8000"));
+        titleView.setTextSize(18);
+        box.addView(titleView);
+
+        TextView hintView = new TextView(this);
+        hintView.setText("صوّر هذه الشاشة وأرسلها للمساعدة، أو اضغط إعادة المحاولة:");
+        hintView.setTextColor(Color.parseColor("#F4F5F6"));
+        hintView.setTextSize(13);
+        hintView.setPadding(0, 16, 0, 20);
+        box.addView(hintView);
+
+        if (allowRetry) {
+            Button retryBtn = new Button(this);
+            retryBtn.setText("إعادة المحاولة الآن");
+            retryBtn.setBackgroundColor(Color.parseColor("#FF8000"));
+            retryBtn.setTextColor(Color.WHITE);
+            retryBtn.setGravity(Gravity.CENTER);
+            retryBtn.setOnClickListener(v -> {
+                try {
+                    initializePosWebView();
+                } catch (Throwable t) {
+                    showDiagnosticScreen("فشل التشغيل مرة أخرى", Log.getStackTraceString(t), false);
                 }
-            }
-        });
+            });
+            box.addView(retryBtn);
+        }
+
+        Button openBrowserBtn = new Button(this);
+        openBrowserBtn.setText("فتح في المتصفح مؤقتاً");
+        openBrowserBtn.setOnClickListener(v -> openExternalUri(POS_ADMIN_URL));
+        LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        btnParams.topMargin = 16;
+        box.addView(openBrowserBtn, btnParams);
+
+        TextView traceView = new TextView(this);
+        traceView.setText(details != null ? details : "No stack trace");
+        traceView.setTextColor(Color.parseColor("#A3ACB3"));
+        traceView.setTextSize(11);
+        traceView.setPadding(0, 24, 0, 0);
+        traceView.setTextIsSelectable(true);
+        box.addView(traceView);
+
+        scrollView.addView(box);
+        setContentView(scrollView);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            super.onBackPressed();
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -147,24 +262,27 @@ public class MainActivity extends AppCompatActivity {
             );
         }
 
-        CookieManager cookieManager = CookieManager.getInstance();
-        cookieManager.setAcceptCookie(true);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            cookieManager.setAcceptThirdPartyCookies(targetWebView, true);
+        try {
+            CookieManager cookieManager = CookieManager.getInstance();
+            cookieManager.setAcceptCookie(true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                cookieManager.setAcceptThirdPartyCookies(targetWebView, true);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
     private boolean isPrintManagerReady() {
-        PrintManager printManager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
-        if (printManager == null) {
-            return false;
-        }
         try {
+            PrintManager printManager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+            if (printManager == null) {
+                return false;
+            }
             PackageManager pm = getPackageManager();
             int enabledState = pm.getApplicationEnabledSetting(PRINT_SPOOLER_PACKAGE);
             return enabledState != PackageManager.COMPONENT_ENABLED_STATE_DISABLED
                 && enabledState != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER;
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             return true;
         }
     }
@@ -195,15 +313,13 @@ public class MainActivity extends AppCompatActivity {
                 }
                 activePrintWebView.stopLoading();
                 activePrintWebView.destroy();
-            } catch (Exception ignored) {
+            } catch (Throwable ignored) {
             }
             activePrintWebView = null;
         }
     }
 
     private PrintAttributes buildSafeAndroid6PrintAttributes() {
-        // Avoiding custom unknown MediaSize IDs prevents Android 6.0.1 Print Spooler rejections;
-        // receipt CSS @page handles 58mm/80mm layout cleanly.
         PrintAttributes.Builder builder = new PrintAttributes.Builder();
         builder.setMinMargins(PrintAttributes.Margins.NO_MARGINS);
         builder.setColorMode(PrintAttributes.COLOR_MODE_MONOCHROME);
@@ -234,7 +350,7 @@ public class MainActivity extends AppCompatActivity {
                 adapter = sourceWebView.createPrintDocumentAdapter();
             }
             printManager.print(safeJobName, adapter, buildSafeAndroid6PrintAttributes());
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Toast.makeText(
                 MainActivity.this,
                 "خطأ في Print Spooler: " + e.getMessage(),
@@ -248,13 +364,14 @@ public class MainActivity extends AppCompatActivity {
             if (isFinishing() || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed())) {
                 return;
             }
+            if (rootContainer == null) {
+                return;
+            }
             destroyActivePrintWebView();
 
             final WebView receiptWebView = new WebView(MainActivity.this);
             receiptWebView.getSettings().setJavaScriptEnabled(false);
             receiptWebView.getSettings().setDefaultTextEncodingName("UTF-8");
-            // Critical on Android 6.0.1: attach offscreen WebView invisibly inside root layout
-            // so Chromium actually lays out and renders the receipt instead of outputting blank pages.
             receiptWebView.setVisibility(View.INVISIBLE);
             rootContainer.addView(
                 receiptWebView,
@@ -318,11 +435,10 @@ public class MainActivity extends AppCompatActivity {
         if (f.canWrite()) return true;
         Process proc = null;
         try {
-            // Only runs against hardcoded constant port path on userdebug builds
             proc = Runtime.getRuntime().exec(new String[] { "su", "-c", "chmod 666 " + validatedSafePort });
             proc.waitFor();
             return f.canWrite();
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             return false;
         } finally {
             if (proc != null) {
@@ -339,7 +455,7 @@ public class MainActivity extends AppCompatActivity {
             fos.write(payload);
             fos.flush();
             return true;
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             return false;
         }
     }
@@ -379,13 +495,12 @@ public class MainActivity extends AppCompatActivity {
                 os.flush();
                 Thread.sleep(250);
                 return true;
-            } catch (Exception ignored) {
-                // Try next paired device if any
+            } catch (Throwable ignored) {
             } finally {
                 if (socket != null) {
                     try {
                         socket.close();
-                    } catch (Exception ignored) {
+                    } catch (Throwable ignored) {
                     }
                 }
             }
@@ -427,7 +542,7 @@ public class MainActivity extends AppCompatActivity {
             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
             startActivity(intent);
             return true;
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             return true;
         }
     }
@@ -580,7 +695,7 @@ public class MainActivity extends AppCompatActivity {
                             }
                         }
                     }
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                 }
                 result.put("printServices", printServices);
 
@@ -600,10 +715,10 @@ public class MainActivity extends AppCompatActivity {
                             }
                         }
                     }
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                 }
                 result.put("discoveredNodes", discoveredNodes);
-            } catch (Exception ignored) {
+            } catch (Throwable ignored) {
             }
             return result.toString();
         }
@@ -641,7 +756,6 @@ public class MainActivity extends AppCompatActivity {
                         }
                     }
 
-                    // Auto-probe writable/internal ports first, then paired Bluetooth SPP
                     for (String port : SAFE_PRINTER_PORTS) {
                         if (writeBytesToPort(port, payload)) {
                             final String usedPort = port;
@@ -660,7 +774,7 @@ public class MainActivity extends AppCompatActivity {
                         "لم يتم العثور على طابعة بلوتوث أو منفذ داخلي متاح — استخدم Print Spooler",
                         Toast.LENGTH_LONG
                     ).show());
-                } catch (final Exception e) {
+                } catch (final Throwable e) {
                     mainHandler.post(() -> Toast.makeText(
                         MainActivity.this,
                         "خطأ أثناء الطباعة المباشرة: " + e.getMessage(),
