@@ -9,6 +9,8 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -16,6 +18,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.content.pm.ServiceInfo;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -66,9 +69,11 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
@@ -274,7 +279,12 @@ public class MainActivity extends Activity {
     private String getSavedPrinterTarget() {
         try {
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-            return prefs.getString(KEY_PRINTER_TARGET, "");
+            String saved = prefs.getString(KEY_PRINTER_TARGET, "");
+            if ("usb:03EB:2403".equalsIgnoreCase(saved) || "usb:0424:EC00".equalsIgnoreCase(saved)) {
+                prefs.edit().remove(KEY_PRINTER_TARGET).apply();
+                return "";
+            }
+            return saved;
         } catch (Throwable ignored) {
             return "";
         }
@@ -612,15 +622,35 @@ public class MainActivity extends Activity {
         diagHeader.setPadding(0, dp(16), 0, dp(6));
         root.addView(diagHeader);
 
+        final String diagText = buildHardwareDiagnosticsSummary(optionalTechTrace);
+
+        Button copyDiagBtn = makeStyledButton("نسخ التشخيص الكامل (للمساعدة)", "#262B31", "#F4F5F6");
+        copyDiagBtn.setOnClickListener(v -> {
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("Kairos Diagnostics", diagText));
+                    Toast.makeText(MainActivity.this, "تم نسخ التقرير الكامل", Toast.LENGTH_SHORT).show();
+                }
+            } catch (Throwable ignored) {
+            }
+        });
+        root.addView(copyDiagBtn);
+
         TextView diagBody = new TextView(this);
-        diagBody.setText(buildHardwareDiagnosticsSummary(optionalTechTrace));
+        diagBody.setText(diagText);
         diagBody.setTextColor(Color.parseColor("#9CA3AF"));
-        diagBody.setTextSize(11);
+        diagBody.setTextSize(10.5f);
         diagBody.setTypeface(Typeface.MONOSPACE);
         diagBody.setPadding(dp(10), dp(10), dp(10), dp(10));
         diagBody.setBackground(makeCardBg("#111417", "#262B31", 10));
         diagBody.setTextIsSelectable(true);
-        root.addView(diagBody);
+        LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        diagLp.topMargin = dp(8);
+        root.addView(diagBody, diagLp);
 
         scrollView.addView(root);
         setContentView(scrollView);
@@ -677,20 +707,31 @@ public class MainActivity extends Activity {
                         onEscPosPrintSuccess("تمت الطباعة بنجاح عبر البلوتوث (" + addr + ")", fromExternalBrowser);
                         return;
                     }
-                } else if (preferredTarget != null && !preferredTarget.trim().isEmpty()) {
+                    } else if (preferredTarget != null && !preferredTarget.trim().isEmpty()) {
                     String safePort = resolveAllowlistedPort(preferredTarget);
-                    if (safePort != null && writeBytesToPort(safePort, payload)) {
-                        onEscPosPrintSuccess("تمت الطباعة بنجاح على المنفذ " + safePort, fromExternalBrowser);
-                        return;
+                    if (safePort != null) {
+                        String portErr = tryWritePortDetailed(safePort, payload);
+                        if (portErr == null) {
+                            onEscPosPrintSuccess("تمت الطباعة بنجاح على المنفذ " + safePort, fromExternalBrowser);
+                            return;
+                        } else {
+                            updateHubStatus("فشل الإرسال للمنفذ " + safePort + ":\n" + portErr, true);
+                            return;
+                        }
                     }
                 }
 
+                StringBuilder portFailures = new StringBuilder();
                 for (String port : SAFE_PRINTER_PORTS) {
-                    if (writeBytesToPort(port, payload)) {
+                    File pf = new File(port);
+                    if (!pf.exists()) continue;
+                    String portErr = tryWritePortDetailed(port, payload);
+                    if (portErr == null) {
                         savePrinterTarget(port);
                         onEscPosPrintSuccess("تمت الطباعة بنجاح على المنفذ " + port, fromExternalBrowser);
                         return;
                     }
+                    portFailures.append(port).append(": ").append(portErr).append(" | ");
                 }
 
                 List<UsbDevice> usbCandidates = findUsbPrinterCandidates();
@@ -715,18 +756,19 @@ public class MainActivity extends Activity {
                     return;
                 }
 
+                final String failSummary = portFailures.toString().trim();
                 mainHandler.post(() -> {
                     if (fromExternalBrowser && fallbackPlainText != null && !fallbackPlainText.trim().isEmpty()) {
                         updateHubStatus(
-                            "لم يتم العثور على منفذ ESC/POS مباشر — تم فتح Print Spooler تلقائياً.",
+                            "لم يتم العثور على منفذ ESC/POS متاح — تم فتح Print Spooler تلقائياً.",
                             false
                         );
                         printPlainTextViaPrintSpooler(fallbackPlainText, jobName);
                     } else {
-                        updateHubStatus(
-                            "تعذر العثور على منفذ طابعة مباشر (/dev أو USB أو بلوتوث). اضغط «اختبار طباعة النظام (Print Spooler)» أو صوّر تشخيص المنافذ بالأسفل.",
-                            true
-                        );
+                        String msg = failSummary.isEmpty()
+                            ? "لم يظهر منفذ طابعة (/dev أو USB أو بلوتوث). صوّر التقرير بالأسفل."
+                            : "تفاصيل الفشل: " + failSummary + " — صوّر التقرير بالأسفل.";
+                        updateHubStatus(msg, true);
                     }
                 });
             } catch (final Throwable e) {
@@ -912,8 +954,13 @@ public class MainActivity extends Activity {
     }
 
     private UsbInterface findBestPrinterInterface(UsbDevice device) {
-        UsbInterface cdcOrVendor = null;
-        UsbInterface anyBulkOut = null;
+        // Ignore known non-printer composite chips on T-Connect V2 (03EB:2403 Atmel MSC+KYB, 0424:EC00 LAN95xx)
+        int vid = device.getVendorId();
+        int pid = device.getProductId();
+        if ((vid == 0x03EB && pid == 0x2403) || (vid == 0x0424 && pid == 0xEC00)) {
+            return null;
+        }
+        UsbInterface cdcData = null;
         for (int i = 0; i < device.getInterfaceCount(); i++) {
             UsbInterface iface = device.getInterface(i);
             if (findBulkOutEndpoint(iface) == null) {
@@ -923,13 +970,11 @@ public class MainActivity extends Activity {
             if (cls == UsbConstants.USB_CLASS_PRINTER) {
                 return iface;
             }
-            if (cls == UsbConstants.USB_CLASS_CDC_DATA || cls == UsbConstants.USB_CLASS_COMM
-                || cls == UsbConstants.USB_CLASS_VENDOR_SPEC) {
-                if (cdcOrVendor == null) cdcOrVendor = iface;
+            if (cls == UsbConstants.USB_CLASS_CDC_DATA || cls == UsbConstants.USB_CLASS_COMM) {
+                if (cdcData == null) cdcData = iface;
             }
-            if (anyBulkOut == null) anyBulkOut = iface;
         }
-        return cdcOrVendor != null ? cdcOrVendor : anyBulkOut;
+        return cdcData;
     }
 
     private List<UsbDevice> findUsbPrinterCandidates() {
@@ -1057,75 +1102,122 @@ public class MainActivity extends Activity {
         }
         sb.append("\n");
 
-        // Installed POS / Printer related packages
-        sb.append("Printer/POS Apps: ");
+        // Non-AOSP & hardware/test/printer packages + their Services
+        sb.append("Vendor/Test Apps:\n");
         try {
-            List<PackageInfo> pkgs = getPackageManager().getInstalledPackages(0);
+            List<PackageInfo> pkgs = getPackageManager().getInstalledPackages(PackageManager.GET_SERVICES);
             int count = 0;
             for (PackageInfo pkg : pkgs) {
-                String n = pkg.packageName != null ? pkg.packageName.toLowerCase(Locale.US) : "";
-                if (n.contains("print") || n.contains("pos") || n.contains("thermal")
-                    || n.contains("takeaway") || n.contains("torg") || n.contains("rawbt")
-                    || n.contains("esc") || n.contains("quectel") || n.contains("webview")) {
-                    if (count > 0) sb.append(", ");
-                    sb.append(pkg.packageName);
+                String n = pkg.packageName != null ? pkg.packageName : "";
+                String low = n.toLowerCase(Locale.US);
+                boolean isStock = low.startsWith("com.android.") || low.startsWith("com.google.")
+                    || low.startsWith("com.qualcomm.") || low.startsWith("org.codeaurora.");
+                boolean isInteresting = low.contains("print") || low.contains("pos") || low.contains("thermal")
+                    || low.contains("takeaway") || low.contains("torg") || low.contains("test")
+                    || low.contains("factory") || low.contains("diag") || low.contains("serial")
+                    || low.contains("quectel") || low.contains("hprt") || low.contains("sprt")
+                    || low.contains("webview") || low.contains("hardware") || low.contains("device");
+                if (!isStock || isInteresting) {
+                    sb.append(" - ").append(n);
+                    if (pkg.services != null && pkg.services.length > 0) {
+                        sb.append(" [svc:");
+                        for (int s = 0; s < pkg.services.length; s++) {
+                            if (s > 0) sb.append(",");
+                            ServiceInfo si = pkg.services[s];
+                            String sn = si.name != null ? si.name : "";
+                            if (sn.startsWith(n)) sn = sn.substring(n.length());
+                            sb.append(sn).append(si.exported ? "(exp)" : "");
+                        }
+                        sb.append("]");
+                    }
+                    sb.append("\n");
                     count++;
                 }
             }
-            if (count == 0) sb.append("none");
+            if (count == 0) sb.append(" none\n");
+        } catch (Throwable t) {
+            sb.append(" err: ").append(t.getMessage()).append("\n");
+        }
+
+        // System Binder Services
+        sb.append("SysServices: ");
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            String[] svcs = (String[]) sm.getMethod("listServices").invoke(null);
+            if (svcs != null) {
+                int shown = 0;
+                for (String s : svcs) {
+                    if (s == null) continue;
+                    String low = s.toLowerCase(Locale.US);
+                    if (low.contains("print") || low.contains("pos") || low.contains("serial")
+                        || low.contains("uart") || low.contains("torg") || low.contains("takeaway")
+                        || low.contains("hard") || low.contains("misc") || low.contains("oem")
+                        || low.contains("vendor") || low.contains("qti") || low.contains("quectel")
+                        || low.contains("usb") || low.contains("tty")) {
+                        if (shown > 0) sb.append(", ");
+                        sb.append(s);
+                        shown++;
+                    }
+                }
+                if (shown == 0) sb.append("(total=").append(svcs.length).append(")");
+            }
         } catch (Throwable t) {
             sb.append("err");
         }
         sb.append("\n");
 
-        // /dev candidates
-        sb.append("/dev candidates: ");
-        try {
-            File[] files = new File("/dev").listFiles();
-            int count = 0;
-            if (files != null) {
-                for (File entry : files) {
-                    String name = entry.getName();
-                    boolean matches = name.startsWith("ttyHS") || name.startsWith("ttyMSM")
-                        || name.startsWith("ttyUSB") || name.startsWith("ttyACM")
-                        || name.startsWith("lp") || name.contains("print")
-                        || name.contains("thermal") || name.matches("^ttyS[0-3]$");
-                    if (matches && !"ttyHSL0".equals(name)) {
-                        if (count > 0) sb.append(", ");
-                        sb.append("/dev/").append(name).append(entry.canWrite() ? "(RW)" : "(RO)");
-                        count++;
-                    }
-                }
-            }
-            if (count == 0) sb.append("none");
-        } catch (Throwable t) {
-            sb.append("err");
-        }
+        // /dev candidates & ls -l
+        sb.append("/dev ls: ").append(runQuickShellRead(new String[] { "ls", "-l", "/dev/ttyHSL1" })).append("\n");
+        sb.append("su check: ").append(new File("/system/xbin/su").exists() ? "/system/xbin/su " : "")
+            .append(new File("/system/bin/su").exists() ? "/system/bin/su " : "")
+            .append(runQuickShellRead(new String[] { "getenforce" })).append("\n");
 
-        // All attached USB Host devices
-        sb.append("\nUSB Devices: ");
+        // All attached USB Host devices + interfaces
+        sb.append("USB Interfaces:\n");
         try {
             UsbManager usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
             if (usbManager == null || usbManager.getDeviceList().isEmpty()) {
-                sb.append("none");
+                sb.append(" none\n");
             } else {
-                int i = 0;
                 for (UsbDevice dev : usbManager.getDeviceList().values()) {
-                    if (i > 0) sb.append(" | ");
-                    sb.append(getUsbDeviceDisplayName(dev))
-                        .append(" [cls=").append(dev.getDeviceClass())
-                        .append(",perm=").append(usbManager.hasPermission(dev)).append("]");
-                    i++;
+                    sb.append(" * ").append(getUsbDeviceDisplayName(dev))
+                        .append(" cls=").append(dev.getDeviceClass())
+                        .append(" ifaces=").append(dev.getInterfaceCount()).append(": ");
+                    for (int idx = 0; idx < dev.getInterfaceCount(); idx++) {
+                        UsbInterface iface = dev.getInterface(idx);
+                        sb.append("[id=").append(iface.getId())
+                            .append(",c=").append(iface.getInterfaceClass())
+                            .append(",s=").append(iface.getInterfaceSubclass())
+                            .append(",p=").append(iface.getInterfaceProtocol())
+                            .append(",out=").append(findBulkOutEndpoint(iface) != null)
+                            .append("]");
+                    }
+                    sb.append("\n");
                 }
             }
         } catch (Throwable t) {
-            sb.append("err");
+            sb.append(" err\n");
         }
 
         if (optionalTechTrace != null && !optionalTechTrace.trim().isEmpty()) {
-            sb.append("\n\nLast Trace:\n").append(optionalTechTrace.trim());
+            sb.append("\nLast Trace:\n").append(optionalTechTrace.trim());
         }
         return sb.toString();
+    }
+
+    private String runQuickShellRead(String[] cmd) {
+        Process p = null;
+        try {
+            p = Runtime.getRuntime().exec(cmd);
+            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+            String line = br.readLine();
+            p.waitFor();
+            return line != null ? line.trim() : "";
+        } catch (Throwable t) {
+            return "err(" + t.getMessage() + ")";
+        } finally {
+            if (p != null) p.destroy();
+        }
     }
 
     private void openUrlInChrome(String url) {
@@ -1333,35 +1425,33 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    private boolean tryGrantUserdebugPortAccess(String validatedSafePort) {
+    private String tryWritePortDetailed(String validatedSafePort, byte[] payload) {
         File f = new File(validatedSafePort);
-        if (!f.exists()) return false;
-        if (f.canWrite()) return true;
-        Process proc = null;
-        try {
-            proc = Runtime.getRuntime().exec(new String[] { "su", "-c", "chmod 666 " + validatedSafePort });
-            proc.waitFor();
-            return f.canWrite();
-        } catch (Throwable ignored) {
-            return false;
-        } finally {
-            if (proc != null) {
-                proc.destroy();
+        if (!f.exists()) return "not exists";
+        String suNote = "";
+        if (!f.canWrite()) {
+            Process proc = null;
+            try {
+                proc = Runtime.getRuntime().exec(new String[] { "su", "-c", "chmod 666 " + validatedSafePort });
+                int code = proc.waitFor();
+                if (code != 0) suNote = "su exit=" + code + "; ";
+            } catch (Throwable t) {
+                suNote = "su err=" + t.getMessage() + "; ";
+            } finally {
+                if (proc != null) proc.destroy();
             }
+        }
+        try (FileOutputStream fos = new FileOutputStream(f)) {
+            fos.write(payload);
+            fos.flush();
+            return null;
+        } catch (Throwable t) {
+            return suNote + t.getMessage();
         }
     }
 
     private boolean writeBytesToPort(String validatedSafePort, byte[] payload) {
-        if (!tryGrantUserdebugPortAccess(validatedSafePort)) {
-            return false;
-        }
-        try (FileOutputStream fos = new FileOutputStream(new File(validatedSafePort))) {
-            fos.write(payload);
-            fos.flush();
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
+        return tryWritePortDetailed(validatedSafePort, payload) == null;
     }
 
     private boolean hasBluetoothConnectPermission() {
