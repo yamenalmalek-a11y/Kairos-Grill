@@ -246,6 +246,24 @@ export function buildRawBtEscPosUri(
   return `rawbt:base64,${buildThermalEscPosBase64(order, paperWidth)}`;
 }
 
+export function buildKairosPrintUri(
+  order: OrderRecord,
+  paperWidth: ReceiptPaperWidth = '58mm',
+  target = ''
+): string {
+  const escPos = buildThermalEscPosBase64(order, paperWidth);
+  const text = buildThermalReceiptText(order, paperWidth);
+  const params = new URLSearchParams({
+    data: escPos,
+    text,
+    job: `Kairos_${order.orderNumber}`,
+  });
+  if (target && target.trim().length > 0) {
+    params.set('target', target.trim());
+  }
+  return `kairosprint://print?${params.toString()}`;
+}
+
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')

@@ -5,6 +5,7 @@ import { KAIROS_ASSETS, KAIROS_INFO, formatEuro } from '@/src/data/kairosData';
 import { OrderRecord } from '@/src/services/kairosFirebase';
 import {
   ReceiptPaperWidth,
+  buildKairosPrintUri,
   buildRawBtEscPosUri,
   buildThermalEscPosBase64,
   buildThermalReceiptHtml,
@@ -238,6 +239,7 @@ export function ThermalReceiptModal({
     }
   });
 
+  const kairosPrintUri = buildKairosPrintUri(order, paperWidth, printerTarget);
   const rawBtUri = buildRawBtEscPosUri(order, paperWidth);
   const escPosBase64 = buildThermalEscPosBase64(order, paperWidth);
   const receiptText = buildThermalReceiptText(order, paperWidth);
@@ -389,6 +391,21 @@ export function ThermalReceiptModal({
     }, 1100);
   };
 
+  const handleKairosPosUriClick = () => {
+    setPrintHint(null);
+    window.setTimeout(() => {
+      if (document.visibilityState === 'visible' && document.hasFocus()) {
+        setPrintHint({
+          text:
+            lang === 'ar'
+              ? 'لم يفتح تطبيق Kairos Admin. تأكد من تثبيت آخر تحديث للتطبيق على التابلت.'
+              : 'Kairos Admin App hat nicht geantwortet. Bitte neuestes APK installieren.',
+          isError: true,
+        });
+      }
+    }, 1200);
+  };
+
   const handleRawBtClick = () => {
     setPrintHint(null);
     window.setTimeout(() => {
@@ -396,7 +413,7 @@ export function ThermalReceiptModal({
         setPrintHint({
           text:
             lang === 'ar'
-              ? 'لم يفتح تطبيق RawBT. تأكد من تثبيت RawBT على الجهاز أو استخدم غلاف Q2 مع AndroidPrinter.'
+              ? 'لم يفتح تطبيق RawBT. تأكد من تثبيت RawBT أو استخدم زر «طباعة (Kairos POS)».'
               : 'RawBT hat nicht geantwortet. Bitte prüfen, ob RawBT installiert ist.',
           isError: true,
         });
@@ -485,7 +502,7 @@ export function ThermalReceiptModal({
                   : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
               }`}
             >
-              58 mm (Q2 / Sunmi)
+              58 mm (POS)
             </button>
             <button
               type="button"
@@ -553,13 +570,13 @@ export function ThermalReceiptModal({
               </button>
             ) : (
               <a
-                href={rawBtUri}
-                onClick={handleRawBtClick}
+                href={kairosPrintUri}
+                onClick={handleKairosPosUriClick}
                 className="h-11 px-4 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
               >
                 <Zap className="w-4 h-4" />
                 <span>
-                  {lang === 'ar' ? 'طباعة Sunmi / RawBT' : 'Sunmi / RawBT Druck'}
+                  {lang === 'ar' ? 'طباعة (Kairos POS)' : 'Drucken (Kairos POS)'}
                 </span>
               </a>
             )}
@@ -639,20 +656,31 @@ export function ThermalReceiptModal({
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className={`grid gap-2 ${hasEscPosBridge ? 'grid-cols-2' : 'grid-cols-3'}`}>
+            {!hasEscPosBridge && (
+              <a
+                href={rawBtUri}
+                onClick={handleRawBtClick}
+                className="h-9 px-2.5 rounded-[10px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[11.5px] font-bold inline-flex items-center justify-center gap-1 transition-colors"
+              >
+                <Zap className="w-3.5 h-3.5 text-[#4ADE80]" />
+                <span>RawBT</span>
+              </a>
+            )}
+
             <button
               type="button"
               onClick={handleShareReceipt}
-              className="h-9 px-3 rounded-[10px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[12px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+              className="h-9 px-2.5 rounded-[10px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[11.5px] font-bold inline-flex items-center justify-center gap-1 transition-colors"
             >
               <Share2 className="w-3.5 h-3.5 text-[#FF8000]" />
-              <span>{lang === 'ar' ? 'مشاركة لتطبيق الطباعة' : 'An Druck-App teilen'}</span>
+              <span>{lang === 'ar' ? 'مشاركة' : 'Teilen'}</span>
             </button>
 
             <button
               type="button"
               onClick={handleCopyReceipt}
-              className="h-9 px-3 rounded-[10px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[12px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+              className="h-9 px-2.5 rounded-[10px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[11.5px] font-bold inline-flex items-center justify-center gap-1 transition-colors"
             >
               {copied ? (
                 <Check className="w-3.5 h-3.5 text-[#4ADE80]" />
@@ -665,8 +693,8 @@ export function ThermalReceiptModal({
                     ? 'تم النسخ!'
                     : 'Kopiert!'
                   : lang === 'ar'
-                    ? 'نسخ نص الفاتورة'
-                    : 'Bon-Text kopieren'}
+                    ? 'نسخ النص'
+                    : 'Kopieren'}
               </span>
             </button>
           </div>
@@ -674,11 +702,11 @@ export function ThermalReceiptModal({
           <p className="text-[11px] text-[#A3ACB3] text-center leading-relaxed">
             {hasAndroidPrinter
               ? lang === 'ar'
-                ? 'تم ربط التطبيق بخدمة Print Spooler — اضغط «طباعة (Print Spooler)» واختر طابعة الجهاز أو حفظ PDF.'
-                : 'Mit Print Spooler verbunden — „Drucken (Print Spooler)“ öffnet den Systemdruckdialog.'
+                ? 'تم ربط التطبيق بخدمة Print Spooler — اضغط «طباعة (Print Spooler)» أو «طباعة مباشرة».'
+                : 'Mit Print Spooler verbunden — „Drucken (Print Spooler)“ oder Direktdruck nutzen.'
               : lang === 'ar'
-                ? 'عند الضغط على طباعة سيتم استدعاء Print Spooler في الجهاز (أو استخدم RawBT / مشاركة النص إذا لزم).'
-                : 'Öffnet den Systemdruck (Print Spooler) im 58mm/80mm Bon-Format.'}
+                ? 'للطباعة من Chrome على التابلت اضغط «طباعة (Kairos POS)» أو «طباعة (Print Spooler)».'
+                : 'Für Kassenbon-Druck im Browser „Drucken (Kairos POS)“ oder „Print Spooler“ wählen.'}
           </p>
         </div>
       </div>
