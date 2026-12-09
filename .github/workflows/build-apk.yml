@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build Debug APK (Jicai JP-Q2)
+    name: Build Debug APK (Takeaway / Android 6 POS)
     runs-on: ubuntu-latest
 
     steps:
@@ -26,7 +26,17 @@ jobs:
           java-version: '17'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: |
+            platform-tools
+            platforms;android-34
+            build-tools;34.0.0
+
+      - name: Accept Android SDK Licenses
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -40,6 +50,6 @@ jobs:
       - name: Upload app-debug.apk
         uses: actions/upload-artifact@v4
         with:
-          name: Kairos-Admin-Q2-APK
+          name: Kairos-Admin-POS-APK
           path: android-pos/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
