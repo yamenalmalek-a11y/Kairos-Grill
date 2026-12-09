@@ -142,7 +142,7 @@ export function buildThermalReceiptText(
   return out.join('\n');
 }
 
-export function buildRawBtEscPosUri(
+export function buildThermalEscPosBase64(
   order: OrderRecord,
   paperWidth: ReceiptPaperWidth = '58mm'
 ): string {
@@ -168,7 +168,7 @@ export function buildRawBtEscPosUri(
   pushText(`Tel: ${KAIROS_INFO.phoneDisplay}\n`);
   pushText(dblLine);
 
-  // Order Number & Status Inverted Bar (like Sunmi delivery bon)
+  // Order Number & Status Inverted Bar
   pushRaw(0x1b, 0x45, 0x01, 0x1d, 0x21, 0x11);
   pushText(`#${order.orderNumber}\n`);
   pushRaw(0x1d, 0x21, 0x00);
@@ -230,15 +230,20 @@ export function buildRawBtEscPosUri(
   pushRaw(0x1b, 0x61, 0x01);
   pushText('Vielen Dank für Ihre Bestellung!\n');
   pushText('Kairos Grill · Rostock\n\n\n\n');
-  // GS V 66 0 (partial cut / feed if cutter exists)
   pushRaw(0x1d, 0x56, 0x42, 0x00);
 
   let binary = '';
   for (let i = 0; i < bytes.length; i++) {
     binary += String.fromCharCode(bytes[i]);
   }
-  const base64 = btoa(binary);
-  return `rawbt:base64,${base64}`;
+  return btoa(binary);
+}
+
+export function buildRawBtEscPosUri(
+  order: OrderRecord,
+  paperWidth: ReceiptPaperWidth = '58mm'
+): string {
+  return `rawbt:base64,${buildThermalEscPosBase64(order, paperWidth)}`;
 }
 
 function escapeHtml(value: string): string {

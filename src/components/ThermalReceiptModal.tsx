@@ -6,6 +6,7 @@ import { OrderRecord } from '@/src/services/kairosFirebase';
 import {
   ReceiptPaperWidth,
   buildRawBtEscPosUri,
+  buildThermalEscPosBase64,
   buildThermalReceiptHtml,
   buildThermalReceiptText,
   getReceiptOrderDate,
@@ -182,6 +183,8 @@ declare global {
   interface Window {
     AndroidPrinter?: {
       printHtml?: (htmlDocument: string, jobName: string, paperWidthMm: number) => void;
+      printEscPosBase64?: (base64Bytes: string, preferredTarget: string) => void;
+      getPrinterCapabilitiesJson?: () => string;
       printReceipt?: (receiptText: string) => void;
       printText?: (receiptText: string) => void;
       printBase64?: (base64Image: string) => void;
@@ -194,6 +197,17 @@ declare global {
   }
 }
 
+interface AndroidPrinterCapabilities {
+  model?: string;
+  sdk?: number;
+  printSpoolerReady?: boolean;
+  existingPorts?: string[];
+  writablePorts?: string[];
+  bluetoothDevices?: Array<{ name: string; address: string }>;
+}
+
+const PRINTER_TARGET_KEY = 'kairos_pos_printer_target_v1';
+
 export function ThermalReceiptModal({
   order,
   lang,
@@ -203,15 +217,83 @@ export function ThermalReceiptModal({
 }: ThermalReceiptModalProps) {
   const [copied, setCopied] = useState(false);
   const [printHint, setPrintHint] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [showTargetPicker, setShowTargetPicker] = useState(false);
+  const [printerTarget, setPrinterTarget] = useState<string>(() => {
+    try {
+      return localStorage.getItem(PRINTER_TARGET_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [capabilities, setCapabilities] = useState<AndroidPrinterCapabilities | null>(() => {
+    if (typeof window === 'undefined' || !window.AndroidPrinter?.getPrinterCapabilitiesJson) {
+      return null;
+    }
+    try {
+      return JSON.parse(window.AndroidPrinter.getPrinterCapabilitiesJson()) as AndroidPrinterCapabilities;
+    } catch {
+      return null;
+    }
+  });
+
   const rawBtUri = buildRawBtEscPosUri(order, paperWidth);
+  const escPosBase64 = buildThermalEscPosBase64(order, paperWidth);
   const receiptText = buildThermalReceiptText(order, paperWidth);
+  const hasEscPosBridge =
+    typeof window !== 'undefined' && typeof window.AndroidPrinter?.printEscPosBase64 === 'function';
   const hasAndroidPrinter =
     typeof window !== 'undefined' &&
     Boolean(
       window.AndroidPrinter?.printHtml ||
+        window.AndroidPrinter?.printEscPosBase64 ||
         window.AndroidPrinter?.printReceipt ||
         window.AndroidPrinter?.printText
     );
+
+  const selectPrinterTarget = (nextTarget: string) => {
+    setPrinterTarget(nextTarget);
+    try {
+      localStorage.setItem(PRINTER_TARGET_KEY, nextTarget);
+    } catch {
+      // Ignore storage failures
+    }
+  };
+
+  const refreshCapabilities = () => {
+    if (window.AndroidPrinter?.getPrinterCapabilitiesJson) {
+      try {
+        setCapabilities(
+          JSON.parse(window.AndroidPrinter.getPrinterCapabilitiesJson()) as AndroidPrinterCapabilities
+        );
+      } catch {
+        // Ignore parse failures
+      }
+    }
+    setShowTargetPicker((prev) => !prev);
+  };
+
+  const handleDirectEscPosPrint = () => {
+    setPrintHint(null);
+    const printer = window.AndroidPrinter;
+    if (!printer || typeof printer.printEscPosBase64 !== 'function') return;
+    try {
+      printer.printEscPosBase64(escPosBase64, printerTarget);
+      setPrintHint({
+        text:
+          lang === 'ar'
+            ? 'تم إرسال الفاتورة مباشرة للطابعة الحرارية (ESC/POS).'
+            : 'Direkter ESC/POS-Druckauftrag gesendet.',
+      });
+    } catch {
+      setPrintHint({
+        text:
+          lang === 'ar'
+            ? 'تعذر الإرسال المباشر للمنفذ، جرّب زر Print Spooler.'
+            : 'Direkter Port-Druck fehlgeschlagen, bitte Print Spooler nutzen.',
+        isError: true,
+      });
+    }
+  };
 
   const handleDirectDevicePrint = async () => {
     setPrintHint(null);
@@ -456,17 +538,98 @@ export function ThermalReceiptModal({
               </span>
             </button>
 
-            <a
-              href={rawBtUri}
-              onClick={handleRawBtClick}
-              className="h-11 px-4 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
-            >
-              <Zap className="w-4 h-4" />
-              <span>
-                {lang === 'ar' ? 'طباعة Sunmi / RawBT' : 'Sunmi / RawBT Druck'}
-              </span>
-            </a>
+            {hasEscPosBridge ? (
+              <button
+                type="button"
+                onClick={handleDirectEscPosPrint}
+                className="h-11 px-4 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <Zap className="w-4 h-4" />
+                <span>
+                  {lang === 'ar' ? 'طباعة مباشرة (طابعة التابلت)' : 'Direktdruck (POS / BT)'}
+                </span>
+              </button>
+            ) : (
+              <a
+                href={rawBtUri}
+                onClick={handleRawBtClick}
+                className="h-11 px-4 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <Zap className="w-4 h-4" />
+                <span>
+                  {lang === 'ar' ? 'طباعة Sunmi / RawBT' : 'Sunmi / RawBT Druck'}
+                </span>
+              </a>
+            )}
           </div>
+
+          {hasEscPosBridge && (
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={refreshCapabilities}
+                className="w-full h-8 px-3 rounded-[9px] bg-[#0B0D0F] hover:bg-[#1C2024] border border-[#262B31] text-[11px] font-bold text-[#A3ACB3] transition-colors"
+              >
+                {lang === 'ar'
+                  ? `منفذ الطابعة: ${printerTarget || 'تلقائي (داخلي / بلوتوث)'} — اضغط للاختيار`
+                  : `Drucker-Ziel: ${printerTarget || 'Auto (Intern / Bluetooth)'}`}
+              </button>
+
+              {showTargetPicker && capabilities && (
+                <div className="p-2.5 rounded-[10px] bg-[#0B0D0F] border border-[#262B31] space-y-1.5 text-[11px]">
+                  <p className="text-[#A3ACB3] font-bold">
+                    {lang === 'ar'
+                      ? `الجهاز: ${capabilities.model || 'Android'} (API ${capabilities.sdk || 23})`
+                      : `Gerät: ${capabilities.model || 'Android'} (API ${capabilities.sdk || 23})`}
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => selectPrinterTarget('')}
+                      className={`px-2 py-1 rounded-[7px] border font-bold ${
+                        printerTarget === ''
+                          ? 'bg-[#FF8000] border-[#FF8000] text-white'
+                          : 'bg-[#14171A] border-[#262B31] text-[#A3ACB3]'
+                      }`}
+                    >
+                      {lang === 'ar' ? 'تلقائي' : 'Auto'}
+                    </button>
+                    {(capabilities.existingPorts || []).map((port) => (
+                      <button
+                        key={port}
+                        type="button"
+                        onClick={() => selectPrinterTarget(port)}
+                        className={`px-2 py-1 rounded-[7px] border font-mono ${
+                          printerTarget === port
+                            ? 'bg-[#FF8000] border-[#FF8000] text-white'
+                            : 'bg-[#14171A] border-[#262B31] text-[#F4F5F6]'
+                        }`}
+                      >
+                        {port}
+                      </button>
+                    ))}
+                    {(capabilities.bluetoothDevices || []).map((bt) => {
+                      const val = `bt:${bt.address}`;
+                      return (
+                        <button
+                          key={bt.address}
+                          type="button"
+                          onClick={() => selectPrinterTarget(val)}
+                          className={`px-2 py-1 rounded-[7px] border font-bold ${
+                            printerTarget === val
+                              ? 'bg-[#FF8000] border-[#FF8000] text-white'
+                              : 'bg-[#14171A] border-[#262B31] text-[#4ADE80]'
+                          }`}
+                        >
+                          BT: {bt.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-2 gap-2">
             <button
