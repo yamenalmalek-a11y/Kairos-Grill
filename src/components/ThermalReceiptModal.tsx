@@ -177,6 +177,16 @@ interface ThermalReceiptModalProps {
   onClose: () => void;
 }
 
+declare global {
+  interface Window {
+    AndroidPrinter?: {
+      printReceipt?: (receiptText: string) => void;
+      printReceiptBase64?: (base64Image: string) => void;
+      isConnected?: () => boolean;
+    };
+  }
+}
+
 export function ThermalReceiptModal({
   order,
   lang,
@@ -185,23 +195,104 @@ export function ThermalReceiptModal({
   onClose,
 }: ThermalReceiptModalProps) {
   const [copied, setCopied] = useState(false);
+  const [printHint, setPrintHint] = useState<{ text: string; isError?: boolean } | null>(null);
+  const rawBtUri = buildRawBtEscPosUri(order, paperWidth);
+  const receiptText = buildThermalReceiptText(order, paperWidth);
+  const hasAndroidPrinter =
+    typeof window !== 'undefined' &&
+    Boolean(window.AndroidPrinter && typeof window.AndroidPrinter.printReceipt === 'function');
 
-  const handleBrowserPrint = () => {
+  const handleDirectDevicePrint = () => {
+    setPrintHint(null);
+
+    if (window.AndroidPrinter && typeof window.AndroidPrinter.printReceipt === 'function') {
+      try {
+        window.AndroidPrinter.printReceipt(receiptText);
+        setPrintHint({
+          text:
+            lang === 'ar'
+              ? 'تم إرسال الفاتورة مباشرة إلى طابعة الجهاز (AndroidPrinter).'
+              : 'Druckauftrag direkt an AndroidPrinter (Q2) gesendet.',
+        });
+      } catch {
+        setPrintHint({
+          text:
+            lang === 'ar'
+              ? 'تعذر تنفيذ AndroidPrinter.printReceipt. تأكد من اتصال خدمة الطابعة في الأندرويد.'
+              : 'Fehler bei AndroidPrinter.printReceipt. Druckerdienst prüfen.',
+          isError: true,
+        });
+      }
+      return;
+    }
+
+    const isAndroidWebView =
+      typeof navigator !== 'undefined' && /;\s*wv\)/i.test(navigator.userAgent);
+
+    if (isAndroidWebView) {
+      setPrintHint({
+        text:
+          lang === 'ar'
+            ? 'التطبيق لا يرى جسر الأندرويد (window.AndroidPrinter غير متصل)! تأكد من إضافة addJavascriptInterface في MainActivity.'
+            : 'AndroidPrinter-Brücke (window.AndroidPrinter) nicht gefunden. Bitte addJavascriptInterface prüfen.',
+        isError: true,
+      });
+      return;
+    }
+
+    if (typeof window === 'undefined' || typeof window.print !== 'function') {
+      setPrintHint({
+        text:
+          lang === 'ar'
+            ? 'هذا المتصفح لا يدعم الطباعة المباشرة. استخدم تطبيق الأندرويد أو RawBT.'
+            : 'Dieser Browser unterstützt kein direktes Drucken. Bitte Android-App oder RawBT nutzen.',
+        isError: true,
+      });
+      return;
+    }
+
+    let blurred = false;
+    const onBlur = () => {
+      blurred = true;
+    };
+    window.addEventListener('blur', onBlur, { once: true });
     window.print();
+
+    window.setTimeout(() => {
+      window.removeEventListener('blur', onBlur);
+      if (!blurred && document.hasFocus()) {
+        setPrintHint({
+          text:
+            lang === 'ar'
+              ? 'التطبيق لا يعمل داخل غلاف الأندرويد (AndroidPrinter غير موجود)، ولم تفتح نافذة طابعة المتصفح. ثبّت RawBT أو افتحه داخل غلاف Q2.'
+              : 'Kein AndroidPrinter erkannt und kein Systemdruckdialog verfügbar. Bitte in der Q2-App öffnen oder RawBT nutzen.',
+          isError: true,
+        });
+      }
+    }, 1100);
   };
 
-  const handleRawBtPrint = () => {
-    const uri = buildRawBtEscPosUri(order, paperWidth);
-    window.location.href = uri;
+  const handleRawBtClick = () => {
+    setPrintHint(null);
+    window.setTimeout(() => {
+      if (document.visibilityState === 'visible' && document.hasFocus()) {
+        setPrintHint({
+          text:
+            lang === 'ar'
+              ? 'لم يفتح تطبيق RawBT. تأكد من تثبيت RawBT على الجهاز أو استخدم غلاف Q2 مع AndroidPrinter.'
+              : 'RawBT hat nicht geantwortet. Bitte prüfen, ob RawBT installiert ist.',
+          isError: true,
+        });
+      }
+    }, 1200);
   };
 
   const handleShareReceipt = async () => {
-    const text = buildThermalReceiptText(order, paperWidth);
     if (typeof navigator !== 'undefined' && navigator.share) {
       try {
         await navigator.share({
           title: `Kairos Grill #${order.orderNumber}`,
-          text,
+          text: receiptText,
         });
         return;
       } catch {
@@ -212,9 +303,8 @@ export function ThermalReceiptModal({
   };
 
   const handleCopyReceipt = async () => {
-    const text = buildThermalReceiptText(order, paperWidth);
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(receiptText);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -244,9 +334,13 @@ export function ThermalReceiptModal({
                 : `Kassenbon #${order.orderNumber}`}
             </h2>
             <p className="text-[11px] text-[#A3ACB3]">
-              {lang === 'ar'
-                ? 'مقاس حراري جاهز لأجهزة Sunmi (58mm)'
-                : 'Thermodruck-Format für Sunmi POS'}
+              {hasAndroidPrinter
+                ? lang === 'ar'
+                  ? 'متصل بطابعة جهاز الأندرويد (Q2 / AndroidPrinter)'
+                  : 'Mit AndroidPrinter (Q2 POS) verbunden'
+                : lang === 'ar'
+                  ? 'مقاس حراري جاهز لأجهزة Q2 / Sunmi (58mm)'
+                  : 'Thermodruck-Format für Q2 / Sunmi POS'}
             </p>
           </div>
           <button
@@ -274,7 +368,7 @@ export function ThermalReceiptModal({
                   : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
               }`}
             >
-              58 mm (Sunmi)
+              58 mm (Q2 / Sunmi)
             </button>
             <button
               type="button"
@@ -299,28 +393,46 @@ export function ThermalReceiptModal({
 
         {/* Action Buttons */}
         <div className="p-4 border-t border-[#262B31] bg-[#14171A] space-y-2.5">
+          {printHint && (
+            <div
+              className={`p-2.5 rounded-[10px] border text-[11.5px] font-semibold leading-snug ${
+                printHint.isError
+                  ? 'bg-red-500/15 border-red-500/40 text-red-200'
+                  : 'bg-[#22C55E]/15 border-[#22C55E]/40 text-[#4ADE80]'
+              }`}
+            >
+              {printHint.text}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={handleBrowserPrint}
+              onClick={handleDirectDevicePrint}
               className="h-11 px-4 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
             >
               <Printer className="w-4 h-4" />
               <span>
-                {lang === 'ar' ? 'طباعة الآن (طابعة الجهاز)' : 'Jetzt drucken (58mm)'}
+                {hasAndroidPrinter
+                  ? lang === 'ar'
+                    ? 'طباعة مباشرة (Q2)'
+                    : 'Direkt drucken (Q2)'
+                  : lang === 'ar'
+                    ? 'طباعة الآن (طابعة الجهاز)'
+                    : 'Jetzt drucken (58mm)'}
               </span>
             </button>
 
-            <button
-              type="button"
-              onClick={handleRawBtPrint}
+            <a
+              href={rawBtUri}
+              onClick={handleRawBtClick}
               className="h-11 px-4 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
             >
               <Zap className="w-4 h-4" />
               <span>
                 {lang === 'ar' ? 'طباعة Sunmi / RawBT' : 'Sunmi / RawBT Druck'}
               </span>
-            </button>
+            </a>
           </div>
 
           <div className="grid grid-cols-2 gap-2">
@@ -356,9 +468,13 @@ export function ThermalReceiptModal({
           </div>
 
           <p className="text-[11px] text-[#A3ACB3] text-center leading-relaxed">
-            {lang === 'ar'
-              ? 'للطابعة الداخلية في أجهزة Uber Eats Sunmi: اضغط «طباعة الآن»، وإذا لم تظهر طابعة الجهاز في نافذة أندرويد ثبّت تطبيق RawBT واضغط الزر الأخضر.'
-              : 'Für den integrierten 58mm-Drucker: „Jetzt drucken“ wählen oder für direkten ESC/POS-Druck die kostenlose App RawBT nutzen.'}
+            {hasAndroidPrinter
+              ? lang === 'ar'
+                ? 'تم اكتشاف غلاف الأندرويد (AndroidPrinter) — اضغط «طباعة مباشرة (Q2)» لطباعة الفاتورة فوراً.'
+                : 'AndroidPrinter-Brücke aktiv — „Direkt drucken (Q2)“ startet den Druck sofort.'
+              : lang === 'ar'
+                ? 'للطابعة الداخلية في أجهزة Q2 / Sunmi: افتح التطبيق من غلاف الأندرويد المربوط بـ AndroidPrinter أو استخدم RawBT.'
+                : 'Für Q2 / Sunmi POS: Über die Android-Wrapper-App (AndroidPrinter) oder RawBT direkt drucken.'}
           </p>
         </div>
       </div>

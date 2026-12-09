@@ -1222,7 +1222,7 @@ export function AdminDashboard({
   }
 
   return (
-    <div className="min-h-screen bg-[#0B0D0F] text-[#F4F5F6] flex flex-col">
+    <div className="min-h-screen bg-[#0B0D0F] text-[#F4F5F6] flex flex-col print:min-h-0 print:block print:bg-white print:text-black">
       {installGuideModal}
 
       {/* Hidden Printable Receipt Element rendered exclusively during browser window.print() */}
