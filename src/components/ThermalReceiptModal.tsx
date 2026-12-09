@@ -181,6 +181,8 @@ declare global {
   interface Window {
     AndroidPrinter?: {
       printReceipt?: (receiptText: string) => void;
+      printText?: (receiptText: string) => void;
+      printBase64?: (base64Image: string) => void;
       printReceiptBase64?: (base64Image: string) => void;
       isConnected?: () => boolean;
     };
@@ -198,16 +200,20 @@ export function ThermalReceiptModal({
   const [printHint, setPrintHint] = useState<{ text: string; isError?: boolean } | null>(null);
   const rawBtUri = buildRawBtEscPosUri(order, paperWidth);
   const receiptText = buildThermalReceiptText(order, paperWidth);
-  const hasAndroidPrinter =
-    typeof window !== 'undefined' &&
-    Boolean(window.AndroidPrinter && typeof window.AndroidPrinter.printReceipt === 'function');
+  const androidBridgeFn =
+    typeof window !== 'undefined' && window.AndroidPrinter
+      ? window.AndroidPrinter.printReceipt ?? window.AndroidPrinter.printText
+      : undefined;
+  const hasAndroidPrinter = typeof androidBridgeFn === 'function';
 
   const handleDirectDevicePrint = () => {
     setPrintHint(null);
 
-    if (window.AndroidPrinter && typeof window.AndroidPrinter.printReceipt === 'function') {
+    const bridgePrint =
+      window.AndroidPrinter?.printReceipt ?? window.AndroidPrinter?.printText;
+    if (window.AndroidPrinter && typeof bridgePrint === 'function') {
       try {
-        window.AndroidPrinter.printReceipt(receiptText);
+        bridgePrint.call(window.AndroidPrinter, receiptText);
         setPrintHint({
           text:
             lang === 'ar'
@@ -218,8 +224,8 @@ export function ThermalReceiptModal({
         setPrintHint({
           text:
             lang === 'ar'
-              ? 'تعذر تنفيذ AndroidPrinter.printReceipt. تأكد من اتصال خدمة الطابعة في الأندرويد.'
-              : 'Fehler bei AndroidPrinter.printReceipt. Druckerdienst prüfen.',
+              ? 'تعذر تنفيذ الطباعة عبر AndroidPrinter. تأكد من اتصال خدمة الطابعة في الأندرويد.'
+              : 'Fehler beim Aufruf von AndroidPrinter. Druckerdienst prüfen.',
           isError: true,
         });
       }
