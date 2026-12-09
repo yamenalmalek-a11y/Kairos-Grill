@@ -73,6 +73,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -82,9 +83,11 @@ import java.io.OutputStream;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -1519,12 +1522,13 @@ public class MainActivity extends Activity {
             sb.append(" soClues(").append(soClues.size()).append("): ")
                 .append(soClues.isEmpty() ? "none" : TextUtils.join(" | ", soClues)).append("\n");
 
-            // Scan classes*.dex with strict noise filtering
+            // Scan classes*.dex with strict noise filtering + exact Lcom/gronic/ DEX class/method/field table
             Set<String> dexClues = new LinkedHashSet<>();
             for (String dexName : dexPaths) {
                 ZipEntry de = zf.getEntry(dexName);
                 if (de != null) {
                     scanZipEntryStrings(zf, de, dexClues, 120, false);
+                    inspectGronicDexStructure(zf, de, sb);
                 }
             }
             sb.append(" dexClues(").append(dexClues.size()).append("): ")
@@ -1532,6 +1536,130 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             sb.append(" apkReadErr: ").append(t.getMessage()).append("\n");
         }
+    }
+
+    private void inspectGronicDexStructure(ZipFile zf, ZipEntry dexEntry, StringBuilder sb) {
+        long size = dexEntry.getSize();
+        if (size > 16L * 1024L * 1024L) {
+            sb.append(" gronicDex: tooLarge(").append(size).append(")\n");
+            return;
+        }
+        try (InputStream is = zf.getInputStream(dexEntry);
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[32768];
+            int n;
+            int total = 0;
+            while ((n = is.read(buf)) > 0) {
+                total += n;
+                if (total > 16 * 1024 * 1024) {
+                    sb.append(" gronicDex: streamTooLarge\n");
+                    return;
+                }
+                baos.write(buf, 0, n);
+            }
+            byte[] dex = baos.toByteArray();
+            if (dex.length < 0x70 || dex[0] != 'd' || dex[1] != 'e' || dex[2] != 'x') {
+                return;
+            }
+            int stringIdsSize = readIntLE(dex, 0x38);
+            int stringIdsOff = readIntLE(dex, 0x3C);
+            int typeIdsSize = readIntLE(dex, 0x40);
+            int typeIdsOff = readIntLE(dex, 0x44);
+            int fieldIdsSize = readIntLE(dex, 0x50);
+            int fieldIdsOff = readIntLE(dex, 0x54);
+            int methodIdsSize = readIntLE(dex, 0x58);
+            int methodIdsOff = readIntLE(dex, 0x5C);
+
+            Map<String, Set<String>> classMap = new LinkedHashMap<>();
+
+            for (int i = 0; i < fieldIdsSize && fieldIdsOff + (i + 1) * 8 <= dex.length; i++) {
+                int off = fieldIdsOff + i * 8;
+                int classIdx = readUShortLE(dex, off);
+                int nameIdx = readIntLE(dex, off + 4);
+                String cls = readDexType(dex, typeIdsOff, typeIdsSize, stringIdsOff, stringIdsSize, classIdx);
+                if (cls != null && cls.startsWith("Lcom/gronic/")) {
+                    String member = readDexString(dex, stringIdsOff, stringIdsSize, nameIdx);
+                    addGronicMember(classMap, cls, "f:" + member);
+                }
+            }
+
+            for (int i = 0; i < methodIdsSize && methodIdsOff + (i + 1) * 8 <= dex.length; i++) {
+                int off = methodIdsOff + i * 8;
+                int classIdx = readUShortLE(dex, off);
+                int nameIdx = readIntLE(dex, off + 4);
+                String cls = readDexType(dex, typeIdsOff, typeIdsSize, stringIdsOff, stringIdsSize, classIdx);
+                if (cls != null && cls.startsWith("Lcom/gronic/")) {
+                    String member = readDexString(dex, stringIdsOff, stringIdsSize, nameIdx);
+                    if (member != null && !member.startsWith("<") && !"onCreate".equals(member)
+                        && !"onDestroy".equals(member) && !"onBind".equals(member) && !"run".equals(member)) {
+                        addGronicMember(classMap, cls, member);
+                    }
+                }
+            }
+
+            sb.append(" gronicClasses(").append(classMap.size()).append("):\n");
+            for (Map.Entry<String, Set<String>> entry : classMap.entrySet()) {
+                sb.append("  * ").append(entry.getKey()).append(": ")
+                    .append(TextUtils.join(", ", entry.getValue())).append("\n");
+            }
+        } catch (Throwable t) {
+            sb.append(" gronicDexErr: ").append(t.getMessage()).append("\n");
+        }
+    }
+
+    private void addGronicMember(Map<String, Set<String>> map, String fullDesc, String member) {
+        if (member == null || member.isEmpty()) return;
+        String shortName = fullDesc;
+        if (shortName.startsWith("Lcom/gronic/")) {
+            shortName = shortName.substring("Lcom/gronic/".length());
+        }
+        if (shortName.endsWith(";")) {
+            shortName = shortName.substring(0, shortName.length() - 1);
+        }
+        Set<String> members = map.get(shortName);
+        if (members == null) {
+            members = new LinkedHashSet<>();
+            map.put(shortName, members);
+        }
+        if (members.size() < 40) {
+            members.add(member);
+        }
+    }
+
+    private int readIntLE(byte[] b, int off) {
+        if (off < 0 || off + 4 > b.length) return -1;
+        return (b[off] & 0xFF)
+            | ((b[off + 1] & 0xFF) << 8)
+            | ((b[off + 2] & 0xFF) << 16)
+            | ((b[off + 3] & 0xFF) << 24);
+    }
+
+    private int readUShortLE(byte[] b, int off) {
+        if (off < 0 || off + 2 > b.length) return -1;
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);
+    }
+
+    private String readDexType(byte[] dex, int typeOff, int typeSize, int strOff, int strSize, int typeIdx) {
+        if (typeIdx < 0 || typeIdx >= typeSize) return null;
+        int strIdx = readIntLE(dex, typeOff + typeIdx * 4);
+        return readDexString(dex, strOff, strSize, strIdx);
+    }
+
+    private String readDexString(byte[] dex, int strOff, int strSize, int strIdx) {
+        if (strIdx < 0 || strIdx >= strSize) return null;
+        int dataOff = readIntLE(dex, strOff + strIdx * 4);
+        if (dataOff < 0 || dataOff >= dex.length) return null;
+        int p = dataOff;
+        while (p < dex.length && (dex[p] & 0x80) != 0) {
+            p++;
+        }
+        p++; // advance past final ULEB128 byte
+        int start = p;
+        while (p < dex.length && dex[p] != 0) {
+            p++;
+        }
+        if (start >= dex.length || p < start) return "";
+        return new String(dex, start, Math.min(p - start, 180), Charset.forName("UTF-8"));
     }
 
     private void scanZipEntryStrings(ZipFile zf, ZipEntry entry, Set<String> out, int limit, boolean isNativeSo) {
@@ -1603,13 +1731,15 @@ public class MainActivity extends Activity {
             || low.contains("printerid")
             || low.contains("printercapabilities")
             || low.contains("historyprinter")
+            || low.contains("printers")
+            || low.contains("printer discovery")
+            || low.contains("printer state")
             || low.contains("inputtype")
+            || low.contains("dither")
             || low.contains("type")) {
             return false;
         }
-        return low.contains("gronic")
-            || low.contains("libkiosk")
-            || low.contains("/dev/")
+        return low.contains("/dev/")
             || low.contains("ttyhs")
             || low.contains("ttys")
             || low.contains("ttyusb")
@@ -1627,15 +1757,16 @@ public class MainActivity extends Activity {
             || low.contains("serialport")
             || low.contains("serial_port")
             || low.contains("serialmanager")
-            || low.contains("hostcommunicator")
-            || low.contains("accessorycommunicator")
             || low.contains("printer connected")
             || low.contains("fw:")
             || low.contains("escpos")
-            || low.contains("dither")
             || low.contains("gpio")
             || low.contains("/sys/class/")
-            || (low.contains("printer") && !low.startsWith("android."));
+            || low.contains("hostcommunicator")
+            || low.contains("accessorycommunicator")
+            || low.contains("usb_class_printer")
+            || (low.contains("gronic") && !low.startsWith("lcom/gronic/"))
+            || (low.contains("libkiosk") && !low.startsWith("lcom/gronic/"));
     }
 
     private String runQuickShellMultiLine(String[] cmd) {
