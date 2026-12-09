@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothSocket;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -43,6 +44,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -59,12 +61,17 @@ public class MainActivity extends AppCompatActivity {
     // (Explicitly excludes ttyHSL0 kernel debug console)
     private static final String[] SAFE_PRINTER_PORTS = new String[] {
         "/dev/printer",
+        "/dev/thermal_printer",
+        "/dev/lp0",
         "/dev/usb/lp0",
         "/dev/usb/lp1",
         "/dev/ttyHSL1",
         "/dev/ttyHSL2",
+        "/dev/ttyHSL3",
         "/dev/ttyHS0",
         "/dev/ttyHS1",
+        "/dev/ttyMSM0",
+        "/dev/ttyMSM1",
         "/dev/ttyS1",
         "/dev/ttyS2",
         "/dev/ttyUSB0",
@@ -558,6 +565,44 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }
                 result.put("bluetoothDevices", btList);
+
+                JSONArray printServices = new JSONArray();
+                try {
+                    PackageManager pm = getPackageManager();
+                    List<ResolveInfo> services = pm.queryIntentServices(
+                        new Intent("android.printservice.PrintService"),
+                        0
+                    );
+                    if (services != null) {
+                        for (ResolveInfo info : services) {
+                            if (info.serviceInfo != null) {
+                                printServices.put(info.serviceInfo.packageName);
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                result.put("printServices", printServices);
+
+                JSONArray discoveredNodes = new JSONArray();
+                try {
+                    File devDir = new File("/dev");
+                    File[] files = devDir.listFiles();
+                    if (files != null) {
+                        for (File entry : files) {
+                            String name = entry.getName();
+                            if (name.startsWith("ttyHS") || name.startsWith("ttyMSM")
+                                || name.startsWith("ttyUSB") || name.startsWith("ttyACM")
+                                || name.startsWith("lp") || name.contains("printer")) {
+                                if (!"ttyHSL0".equals(name)) {
+                                    discoveredNodes.put("/dev/" + name);
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                result.put("discoveredNodes", discoveredNodes);
             } catch (Exception ignored) {
             }
             return result.toString();

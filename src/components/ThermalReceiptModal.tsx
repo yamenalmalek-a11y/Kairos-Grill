@@ -204,6 +204,8 @@ interface AndroidPrinterCapabilities {
   existingPorts?: string[];
   writablePorts?: string[];
   bluetoothDevices?: Array<{ name: string; address: string }>;
+  printServices?: string[];
+  discoveredNodes?: string[];
 }
 
 const PRINTER_TARGET_KEY = 'kairos_pos_printer_target_v1';
@@ -626,6 +628,12 @@ export function ThermalReceiptModal({
                       );
                     })}
                   </div>
+                  {(capabilities.printServices?.length || capabilities.discoveredNodes?.length) ? (
+                    <p className="text-[10px] text-[#A3ACB3] font-mono break-all pt-1 border-t border-[#262B31]">
+                      Services: {(capabilities.printServices || []).join(', ') || 'none'} | /dev:{' '}
+                      {(capabilities.discoveredNodes || []).join(', ') || 'none'}
+                    </p>
+                  ) : null}
                 </div>
               )}
             </div>
