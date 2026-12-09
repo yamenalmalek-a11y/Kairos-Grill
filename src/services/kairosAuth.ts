@@ -80,10 +80,57 @@ export async function resolveUserStaffRole(user: User | null): Promise<StaffRole
   return 'customer';
 }
 
+export function getAuthErrorCode(err: unknown): string {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    return String((err as { code?: string }).code || '');
+  }
+  return '';
+}
+
+export function formatAuthErrorMessage(err: unknown, lang: 'ar' | 'de'): string {
+  const code = getAuthErrorCode(err);
+  const host = typeof window !== 'undefined' ? window.location.hostname : '';
+
+  if (code === 'auth/unauthorized-domain') {
+    return lang === 'ar'
+      ? `هذا النطاق (${host}) غير مضاف في Firebase Authentication -> Settings -> Authorized domains.`
+      : `Diese Domain (${host}) ist in Firebase Authentication unter „Authorized domains“ noch nicht freigegeben.`;
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return lang === 'ar'
+      ? 'تسجيل الدخول عبر Google غير مفعّل في Firebase Console (Authentication -> Sign-in method -> Google).'
+      : 'Google-Anmeldung ist in der Firebase Console (Authentication -> Sign-in method) noch nicht aktiviert.';
+  }
+  if (code === 'auth/popup-blocked') {
+    return lang === 'ar'
+      ? 'المتصفح منع نافذة تسجيل الدخول المنبثقة. اسمح بالنوافذ المنبثقة لهذا الموقع وحاول مرة أخرى.'
+      : 'Pop-up wurde vom Browser blockiert. Bitte Pop-ups für diese Seite erlauben und erneut versuchen.';
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return lang === 'ar'
+      ? 'تم إغلاق نافذة Google قبل إتمام تسجيل الدخول.'
+      : 'Das Google-Anmeldefenster wurde vor Abschluss geschlossen.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return lang === 'ar'
+      ? 'تعذر الاتصال بخدمة Google بسبب ضعف أو انقطاع الإنترنت.'
+      : 'Netzwerkfehler bei der Verbindung zu Google. Bitte Internet prüfen.';
+  }
+
+  return lang === 'ar'
+    ? `تعذر تسجيل الدخول${code ? ` (${code})` : ''}. حاول مرة أخرى.`
+    : `Anmeldung fehlgeschlagen${code ? ` (${code})` : ''}. Bitte erneut versuchen.`;
+}
+
 export function subscribeAuthSession(
-  onChange: (state: { ready: boolean; user: User | null; role: StaffRole }) => void
+  onChange: (state: { ready: boolean; user: User | null; role: StaffRole }) => void,
+  onRedirectError?: (err: unknown) => void
 ): () => void {
-  void getRedirectResult(auth).catch(() => {});
+  void getRedirectResult(auth).catch((err) => {
+    if (onRedirectError) {
+      onRedirectError(err);
+    }
+  });
 
   return onAuthStateChanged(auth, (user) => {
     if (!user) {
@@ -103,13 +150,12 @@ export async function signInWithGoogleAccount(options?: {
     const result = await signInWithPopup(auth, googleProvider);
     return result.user;
   } catch (err) {
-    const code =
-      typeof err === 'object' && err !== null && 'code' in err
-        ? String((err as { code?: string }).code)
-        : '';
+    const code = getAuthErrorCode(err);
+    const isTopWindow = typeof window !== 'undefined' && window.self === window.top;
 
     if (
       options?.allowRedirectFallback &&
+      isTopWindow &&
       (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
     ) {
       await signInWithRedirect(auth, googleProvider);

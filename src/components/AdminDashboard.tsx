@@ -39,6 +39,7 @@ import {
   StaffRole,
   SupervisorRecord,
   addSupervisor,
+  formatAuthErrorMessage,
   removeSupervisor,
   signInWithGoogleAccount,
   signOutAccount,
@@ -269,16 +270,21 @@ export function AdminDashboard({
 
   // Subscribe to Firebase Auth state & verify Owner / Supervisor role
   useEffect(() => {
-    const unsub = subscribeAuthSession((next) => {
-      setAuthState(next);
-      if (next.role !== 'owner' && next.role !== 'supervisor') {
-        setOrders([]);
-        setComplaints([]);
-        setSupervisors([]);
-        initialOrdersLoadedRef.current = false;
-        seenOrderIdsRef.current.clear();
+    const unsub = subscribeAuthSession(
+      (next) => {
+        setAuthState(next);
+        if (next.role !== 'owner' && next.role !== 'supervisor') {
+          setOrders([]);
+          setComplaints([]);
+          setSupervisors([]);
+          initialOrdersLoadedRef.current = false;
+          seenOrderIdsRef.current.clear();
+        }
+      },
+      (redirectErr) => {
+        setAuthError(formatAuthErrorMessage(redirectErr, langRef.current));
       }
-    });
+    );
     return unsub;
   }, []);
 
@@ -522,27 +528,7 @@ export function AdminDashboard({
     try {
       await signInWithGoogleAccount({ allowRedirectFallback: isDedicatedLauncherPage });
     } catch (err) {
-      const code =
-        typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as { code?: string }).code)
-          : '';
-      if (code === 'auth/popup-closed-by-user') {
-        setAuthError(
-          lang === 'ar' ? 'تم إلغاء نافذة تسجيل الدخول.' : 'Anmeldefenster wurde geschlossen.'
-        );
-      } else if (code === 'auth/popup-blocked') {
-        setAuthError(
-          lang === 'ar'
-            ? 'المتصفح منع النافذة المنبثقة. اسمح بالنوافذ المنبثقة أو افتح رابط /admin.html في Chrome.'
-            : 'Pop-up wurde blockiert. Bitte Pop-ups erlauben oder /admin.html in Chrome öffnen.'
-        );
-      } else {
-        setAuthError(
-          lang === 'ar'
-            ? 'تعذر تسجيل الدخول الآن. تأكد من الاتصال بالإنترنت وحاول مجدداً.'
-            : 'Anmeldung fehlgeschlagen. Bitte Internetverbindung prüfen und erneut versuchen.'
-        );
-      }
+      setAuthError(formatAuthErrorMessage(err, lang));
     } finally {
       setAuthBusy(false);
     }
@@ -554,10 +540,8 @@ export function AdminDashboard({
     try {
       await signOutAccount();
       await signInWithGoogleAccount({ allowRedirectFallback: isDedicatedLauncherPage });
-    } catch {
-      setAuthError(
-        lang === 'ar' ? 'تعذر تبديل الحساب حالياً.' : 'Kontowechsel fehlgeschlagen.'
-      );
+    } catch (err) {
+      setAuthError(formatAuthErrorMessage(err, lang));
     } finally {
       setAuthBusy(false);
     }

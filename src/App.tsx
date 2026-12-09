@@ -45,6 +45,7 @@ import { DatenschutzModal } from '@/src/components/DatenschutzModal';
 import { prefetchKitchenPublicKey } from '@/src/services/kairosFirebase';
 import {
   StaffRole,
+  formatAuthErrorMessage,
   signInWithGoogleAccount,
   signOutAccount,
   subscribeAuthSession,
@@ -179,20 +180,26 @@ export default function App() {
   }, [lang]);
 
   useEffect(() => {
-    return subscribeAuthSession((next) => {
-      setAuthSession(next);
-      if (next.user && (next.role === 'owner' || next.role === 'supervisor')) {
-        setIsAuthModalOpen(false);
-        if (autoOpenedStaffUidRef.current !== next.user.uid) {
-          autoOpenedStaffUidRef.current = next.user.uid;
-          setIsAdminView(true);
+    return subscribeAuthSession(
+      (next) => {
+        setAuthSession(next);
+        if (next.user && (next.role === 'owner' || next.role === 'supervisor')) {
+          setIsAuthModalOpen(false);
+          if (autoOpenedStaffUidRef.current !== next.user.uid) {
+            autoOpenedStaffUidRef.current = next.user.uid;
+            setIsAdminView(true);
+          }
+        } else {
+          autoOpenedStaffUidRef.current = null;
+          setIsAdminView(false);
         }
-      } else {
-        autoOpenedStaffUidRef.current = null;
-        setIsAdminView(false);
+      },
+      (redirectErr) => {
+        setAuthError(formatAuthErrorMessage(redirectErr, lang));
+        setIsAuthModalOpen(true);
       }
-    });
-  }, []);
+    );
+  }, [lang]);
 
   const getSelectedVariant = (dish: KairosDish): DishVariant | undefined => {
     if (!dish.variants || dish.variants.length === 0) return undefined;
@@ -282,12 +289,8 @@ export default function App() {
     try {
       await signInWithGoogleAccount({ allowRedirectFallback: true });
       setIsAuthModalOpen(false);
-    } catch {
-      setAuthError(
-        lang === 'ar'
-          ? 'تعذر إكمال تسجيل الدخول حالياً. تأكد من السماح بالنوافذ المنبثقة ثم حاول مرة أخرى.'
-          : 'Anmeldung fehlgeschlagen. Bitte Pop-ups erlauben und erneut versuchen.'
-      );
+    } catch (err) {
+      setAuthError(formatAuthErrorMessage(err, lang));
     } finally {
       setAuthBusy(false);
     }
