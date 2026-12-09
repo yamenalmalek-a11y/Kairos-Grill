@@ -15,8 +15,11 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ProviderInfo;
 import android.content.pm.ResolveInfo;
 import android.content.pm.ServiceInfo;
 import android.graphics.Canvas;
@@ -73,10 +76,13 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -84,6 +90,8 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 public class MainActivity extends Activity {
 
@@ -136,6 +144,7 @@ public class MainActivity extends Activity {
     private boolean usbReceiverRegistered = false;
     private volatile byte[] pendingUsbPayload;
     private volatile boolean pendingUsbReturnToChrome = false;
+    private volatile boolean pendingUsbProbeOnly = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService printExecutor = Executors.newSingleThreadExecutor();
 
@@ -149,10 +158,17 @@ public class MainActivity extends Activity {
             UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
             final byte[] payload = pendingUsbPayload;
             final boolean returnToChrome = pendingUsbReturnToChrome;
+            final boolean probeOnly = pendingUsbProbeOnly;
             pendingUsbPayload = null;
             pendingUsbReturnToChrome = false;
+            pendingUsbProbeOnly = false;
 
-            if (granted && device != null && payload != null && payload.length > 0) {
+            if (granted && device != null && probeOnly) {
+                printExecutor.execute(() -> {
+                    String probeReport = probeAndPrintUsbPrinterClass(device, payload);
+                    updateHubStatus(probeReport, probeReport.startsWith("فشل"));
+                });
+            } else if (granted && device != null && payload != null && payload.length > 0) {
                 printExecutor.execute(() -> {
                     if (writeBytesToUsbDevice(device, payload)) {
                         savePrinterTarget(getUsbTargetKey(device));
@@ -581,6 +597,17 @@ public class MainActivity extends Activity {
             portsCard.addView(usbBtn);
         }
 
+        final UsbDevice kioskAtmelUsb = findUsbDeviceByVidPid(0x03EB, 0x2403);
+        if (kioskAtmelUsb != null) {
+            Button probeAtmelBtn = makeStyledButton(
+                "فحص وتجربة USB Printer: 03EB:2403 (iface 1 c=7)",
+                "#1C2024",
+                "#FBBF24"
+            );
+            probeAtmelBtn.setOnClickListener(v -> runUsbPrinterClassProbe(kioskAtmelUsb));
+            portsCard.addView(probeAtmelBtn);
+        }
+
         List<BluetoothDevice> btDevices = findBondedBluetoothDevices();
         for (final BluetoothDevice dev : btDevices) {
             @SuppressLint("MissingPermission")
@@ -595,7 +622,7 @@ public class MainActivity extends Activity {
             portsCard.addView(btBtn);
         }
 
-        if (existingPorts.isEmpty() && usbDevices.isEmpty() && btDevices.isEmpty()) {
+        if (existingPorts.isEmpty() && usbDevices.isEmpty() && btDevices.isEmpty() && kioskAtmelUsb == null) {
             TextView noneView = new TextView(this);
             noneView.setText("لم يظهر منفذ /dev أو USB أو بلوتوث — جرّب «اختبار طباعة النظام (Print Spooler)» بالأعلى.");
             noneView.setTextColor(Color.parseColor("#FBBF24"));
@@ -1002,6 +1029,156 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    private UsbDevice findUsbDeviceByVidPid(int vid, int pid) {
+        try {
+            UsbManager usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+            if (usbManager == null) return null;
+            for (UsbDevice dev : usbManager.getDeviceList().values()) {
+                if (dev.getVendorId() == vid && dev.getProductId() == pid) {
+                    return dev;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private UsbInterface findUsbPrinterClassInterface(UsbDevice device) {
+        if (device == null) return null;
+        for (int i = 0; i < device.getInterfaceCount(); i++) {
+            UsbInterface iface = device.getInterface(i);
+            if (iface.getInterfaceClass() == UsbConstants.USB_CLASS_PRINTER) {
+                return iface;
+            }
+        }
+        return null;
+    }
+
+    private UsbEndpoint findBulkInEndpoint(UsbInterface iface) {
+        if (iface == null) return null;
+        for (int i = 0; i < iface.getEndpointCount(); i++) {
+            UsbEndpoint ep = iface.getEndpoint(i);
+            if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK
+                && ep.getDirection() == UsbConstants.USB_DIR_IN) {
+                return ep;
+            }
+        }
+        return null;
+    }
+
+    private void runUsbPrinterClassProbe(final UsbDevice device) {
+        updateHubStatus("جاري فحص واجهة الطابعة USB (" + getUsbDeviceDisplayName(device) + ")...", false);
+        final byte[] payload = decodeEscPosOrText(buildFallbackReceiptSample(), false);
+        printExecutor.execute(() -> {
+            UsbManager usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+            if (usbManager == null) {
+                updateHubStatus("فشل: UsbManager غير متاح.", true);
+                return;
+            }
+            if (!usbManager.hasPermission(device)) {
+                pendingUsbPayload = payload;
+                pendingUsbReturnToChrome = false;
+                pendingUsbProbeOnly = true;
+                Intent permIntent = new Intent(ACTION_USB_PERMISSION);
+                permIntent.setPackage(getPackageName());
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    flags |= PendingIntent.FLAG_MUTABLE;
+                }
+                PendingIntent pi = PendingIntent.getBroadcast(this, 1, permIntent, flags);
+                usbManager.requestPermission(device, pi);
+                updateHubStatus("اضغط «موافق» على نافذة إذن USB لفحص 03EB:2403.", false);
+                return;
+            }
+            String report = probeAndPrintUsbPrinterClass(device, payload);
+            updateHubStatus(report, report.startsWith("فشل"));
+        });
+    }
+
+    private String probeAndPrintUsbPrinterClass(UsbDevice device, byte[] payload) {
+        UsbManager usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+        if (usbManager == null) return "فشل: UsbManager null";
+        UsbInterface iface = findUsbPrinterClassInterface(device);
+        if (iface == null) return "فشل: لا توجد واجهة Printer Class (c=7)";
+        UsbEndpoint outEp = findBulkOutEndpoint(iface);
+        UsbEndpoint inEp = findBulkInEndpoint(iface);
+
+        UsbDeviceConnection conn = usbManager.openDevice(device);
+        if (conn == null) return "فشل: openDevice returned null";
+        boolean claimed = false;
+        try {
+            claimed = conn.claimInterface(iface, true);
+            if (!claimed) return "فشل: claimInterface returned false";
+
+            byte[] idBuf = new byte[256];
+            int idLen = conn.controlTransfer(0xA1, 0x00, 0, iface.getId(), idBuf, idBuf.length, 1000);
+            String ieeeId = "none(" + idLen + ")";
+            if (idLen > 2) {
+                StringBuilder idStr = new StringBuilder();
+                for (int i = 2; i < idLen; i++) {
+                    int b = idBuf[i] & 0xFF;
+                    if (b >= 32 && b <= 126) idStr.append((char) b);
+                }
+                ieeeId = idStr.length() > 0 ? idStr.toString() : ("rawLen=" + idLen);
+            }
+
+            byte[] stBuf = new byte[1];
+            int stLen = conn.controlTransfer(0xA1, 0x01, 0, iface.getId(), stBuf, 1, 1000);
+            String portStatus = stLen > 0 ? String.format(Locale.US, "0x%02X", stBuf[0] & 0xFF) : ("err(" + stLen + ")");
+
+            // Query ESC/POS Real-time status DLE EOT 1 (10 04 01)
+            byte[] statusQuery = new byte[] { 0x10, 0x04, 0x01 };
+            int qOut = outEp != null ? conn.bulkTransfer(outEp, statusQuery, statusQuery.length, 800) : -1;
+            String inReply = "no_in_ep";
+            if (inEp != null) {
+                byte[] rx = new byte[Math.max(64, inEp.getMaxPacketSize())];
+                int rLen = conn.bulkTransfer(inEp, rx, rx.length, 400);
+                if (rLen > 0) {
+                    StringBuilder hex = new StringBuilder();
+                    for (int i = 0; i < Math.min(rLen, 16); i++) {
+                        hex.append(String.format(Locale.US, "%02X ", rx[i] & 0xFF));
+                    }
+                    inReply = hex.toString().trim();
+                } else {
+                    inReply = "timeout(" + rLen + ")";
+                }
+            }
+
+            int totalSent = 0;
+            int maxPkt = outEp != null ? Math.max(16, Math.min(64, outEp.getMaxPacketSize())) : 64;
+            if (outEp != null && payload != null && payload.length > 0) {
+                int offset = 0;
+                while (offset < payload.length) {
+                    int len = Math.min(maxPkt, payload.length - offset);
+                    byte[] chunk = new byte[len];
+                    System.arraycopy(payload, offset, chunk, 0, len);
+                    int w = conn.bulkTransfer(outEp, chunk, len, 1500);
+                    if (w <= 0) break;
+                    totalSent += w;
+                    offset += w;
+                }
+            }
+
+            return "فحص 03EB:2403 (iface " + iface.getId() + "):\n"
+                + "IEEE1284=" + ieeeId + "\n"
+                + "PortStatus=" + portStatus + " | maxPkt=" + maxPkt + "\n"
+                + "DLE_EOT=" + qOut + " | IN=" + inReply + " | Sent=" + totalSent + "B";
+        } catch (Throwable t) {
+            return "فشل فحص USB: " + t.getMessage();
+        } finally {
+            if (claimed) {
+                try {
+                    conn.releaseInterface(iface);
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                conn.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     // Returns: 1 = printed, 2 = permission requested, 0 = failed
     private int tryPrintViaUsbDevice(UsbDevice device, byte[] payload, boolean returnToChrome) {
         try {
@@ -1166,11 +1343,17 @@ public class MainActivity extends Activity {
         }
         sb.append("\n");
 
-        // /dev candidates & ls -l
-        sb.append("/dev ls: ").append(runQuickShellRead(new String[] { "ls", "-l", "/dev/ttyHSL1" })).append("\n");
+        // /dev, su & UID inspection
+        sb.append("id: ").append(runQuickShellRead(new String[] { "id" })).append("\n");
+        sb.append("su perms:\n").append(runQuickShellMultiLine(new String[] {
+            "ls", "-l", "/system/xbin/su", "/system/bin/su"
+        })).append("\n");
         sb.append("su check: ").append(new File("/system/xbin/su").exists() ? "/system/xbin/su " : "")
             .append(new File("/system/bin/su").exists() ? "/system/bin/su " : "")
             .append(runQuickShellRead(new String[] { "getenforce" })).append("\n");
+        sb.append("tty/usb nodes:\n").append(runQuickShellMultiLine(new String[] {
+            "sh", "-c", "ls -l /dev/ttyHSL* /dev/ttyHS* /dev/ttyS* /dev/usb/* 2>/dev/null"
+        })).append("\n");
 
         // All attached USB Host devices + interfaces
         sb.append("USB Interfaces:\n");
@@ -1180,16 +1363,30 @@ public class MainActivity extends Activity {
                 sb.append(" none\n");
             } else {
                 for (UsbDevice dev : usbManager.getDeviceList().values()) {
+                    String mfg = Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP ? dev.getManufacturerName() : "";
+                    String ser = "";
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && usbManager.hasPermission(dev)) {
+                            ser = dev.getSerialNumber();
+                        }
+                    } catch (Throwable ignored) {
+                    }
                     sb.append(" * ").append(getUsbDeviceDisplayName(dev))
+                        .append(mfg != null && !mfg.isEmpty() ? " mfg=" + mfg : "")
+                        .append(ser != null && !ser.isEmpty() ? " sn=" + ser : "")
                         .append(" cls=").append(dev.getDeviceClass())
+                        .append(" perm=").append(usbManager.hasPermission(dev))
                         .append(" ifaces=").append(dev.getInterfaceCount()).append(": ");
                     for (int idx = 0; idx < dev.getInterfaceCount(); idx++) {
                         UsbInterface iface = dev.getInterface(idx);
+                        UsbEndpoint outEp = findBulkOutEndpoint(iface);
+                        UsbEndpoint inEp = findBulkInEndpoint(iface);
                         sb.append("[id=").append(iface.getId())
                             .append(",c=").append(iface.getInterfaceClass())
                             .append(",s=").append(iface.getInterfaceSubclass())
                             .append(",p=").append(iface.getInterfaceProtocol())
-                            .append(",out=").append(findBulkOutEndpoint(iface) != null)
+                            .append(",out=").append(outEp != null ? outEp.getMaxPacketSize() : "no")
+                            .append(",in=").append(inEp != null ? inEp.getMaxPacketSize() : "no")
                             .append("]");
                     }
                     sb.append("\n");
@@ -1199,16 +1396,191 @@ public class MainActivity extends Activity {
             sb.append(" err\n");
         }
 
+        // Deep inspect Gronic KioskTest & Takeaway Launcher packages (read-only)
+        inspectVendorPackage(sb, "com.gronic.kiosktest");
+        inspectVendorPackage(sb, "com.takeaway.updaterlauncher");
+
+        // System libs/framework clues
+        sb.append("Sys Libs/Fw: ");
+        List<String> sysClues = new ArrayList<>();
+        String[] sysDirs = new String[] { "/system/framework", "/system/lib", "/vendor/lib" };
+        for (String dirPath : sysDirs) {
+            try {
+                String[] names = new File(dirPath).list();
+                if (names == null) continue;
+                for (String nm : names) {
+                    String low = nm.toLowerCase(Locale.US);
+                    if (low.contains("gronic") || low.contains("kiosk") || low.contains("print")
+                        || low.contains("serial") || low.contains("torg") || low.contains("takeaway")) {
+                        sysClues.add(dirPath + "/" + nm);
+                        if (sysClues.size() >= 25) break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (sysClues.size() >= 25) break;
+        }
+        sb.append(sysClues.isEmpty() ? "none" : TextUtils.join(", ", sysClues)).append("\n");
+
         if (optionalTechTrace != null && !optionalTechTrace.trim().isEmpty()) {
             sb.append("\nLast Trace:\n").append(optionalTechTrace.trim());
         }
         return sb.toString();
     }
 
+    private void inspectVendorPackage(StringBuilder sb, String packageName) {
+        sb.append("\nAPK Inspect (").append(packageName).append("):\n");
+        try {
+            PackageManager pm = getPackageManager();
+            int flags = PackageManager.GET_ACTIVITIES
+                | PackageManager.GET_SERVICES
+                | PackageManager.GET_RECEIVERS
+                | PackageManager.GET_PROVIDERS
+                | PackageManager.GET_PERMISSIONS;
+            PackageInfo pi = pm.getPackageInfo(packageName, flags);
+            ApplicationInfo ai = pi.applicationInfo;
+            sb.append(" sharedUid=").append(pi.sharedUserId)
+                .append(" uid=").append(ai != null ? ai.uid : -1)
+                .append(" src=").append(ai != null ? ai.sourceDir : "null").append("\n");
+
+            if (pi.activities != null && pi.activities.length > 0) {
+                sb.append(" acts: ");
+                for (int i = 0; i < pi.activities.length; i++) {
+                    if (i > 0) sb.append(", ");
+                    ActivityInfo act = pi.activities[i];
+                    sb.append(act.name).append(act.exported ? "(exp)" : "");
+                }
+                sb.append("\n");
+            }
+            if (pi.receivers != null && pi.receivers.length > 0) {
+                sb.append(" rcvs: ");
+                for (int i = 0; i < pi.receivers.length; i++) {
+                    if (i > 0) sb.append(", ");
+                    ActivityInfo rcv = pi.receivers[i];
+                    sb.append(rcv.name).append(rcv.exported ? "(exp)" : "");
+                }
+                sb.append("\n");
+            }
+            if (pi.providers != null && pi.providers.length > 0) {
+                sb.append(" provs: ");
+                for (int i = 0; i < pi.providers.length; i++) {
+                    if (i > 0) sb.append(", ");
+                    ProviderInfo pv = pi.providers[i];
+                    sb.append(pv.authority).append(pv.exported ? "(exp)" : "");
+                }
+                sb.append("\n");
+            }
+
+            if (ai != null && ai.sourceDir != null) {
+                inspectApkArchive(sb, ai.sourceDir);
+            }
+        } catch (Throwable t) {
+            sb.append(" err: ").append(t.getMessage()).append("\n");
+        }
+    }
+
+    private void inspectApkArchive(StringBuilder sb, String apkPath) {
+        try (ZipFile zf = new ZipFile(apkPath)) {
+            List<String> nativeLibs = new ArrayList<>();
+            Enumeration<? extends ZipEntry> entries = zf.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                String name = entry.getName();
+                if (name.endsWith(".so")) {
+                    nativeLibs.add(name);
+                }
+            }
+            sb.append(" nativeLibs: ").append(nativeLibs.isEmpty() ? "none" : TextUtils.join(", ", nativeLibs)).append("\n");
+
+            ZipEntry dexEntry = zf.getEntry("classes.dex");
+            if (dexEntry != null) {
+                Set<String> clues = new LinkedHashSet<>();
+                byte[] buf = new byte[32768];
+                StringBuilder token = new StringBuilder();
+                try (InputStream is = zf.getInputStream(dexEntry)) {
+                    int n;
+                    while ((n = is.read(buf)) > 0) {
+                        for (int i = 0; i < n; i++) {
+                            int ch = buf[i] & 0xFF;
+                            if (ch >= 32 && ch <= 126) {
+                                if (token.length() < 140) {
+                                    token.append((char) ch);
+                                }
+                            } else {
+                                if (token.length() >= 4) {
+                                    String s = token.toString();
+                                    if (isInterestingHardwareString(s)) {
+                                        clues.add(s);
+                                        if (clues.size() >= 65) break;
+                                    }
+                                }
+                                token.setLength(0);
+                            }
+                        }
+                        if (clues.size() >= 65) break;
+                    }
+                }
+                sb.append(" dexClues(").append(clues.size()).append("): ");
+                sb.append(clues.isEmpty() ? "none" : TextUtils.join(" | ", clues)).append("\n");
+            }
+        } catch (Throwable t) {
+            sb.append(" apkReadErr: ").append(t.getMessage()).append("\n");
+        }
+    }
+
+    private boolean isInterestingHardwareString(String s) {
+        String low = s.toLowerCase(Locale.US);
+        if (low.startsWith("com/google/") || low.startsWith("android/support/")
+            || low.startsWith("androidx/") || low.startsWith("com/android/")) {
+            return false;
+        }
+        return low.contains("/dev/")
+            || low.contains("tty")
+            || low.contains("03eb")
+            || low.contains("2403")
+            || low.contains("gronic")
+            || low.contains("libkiosk")
+            || low.contains("printer")
+            || low.contains("baud")
+            || low.contains("115200")
+            || low.contains("38400")
+            || low.contains("19200")
+            || low.contains("9600")
+            || low.contains("57600")
+            || low.contains("serialport")
+            || low.contains("serial_port")
+            || low.contains("escpos")
+            || low.contains("hostcommunicator")
+            || low.contains("fw:")
+            || low.contains("thermal");
+    }
+
+    private String runQuickShellMultiLine(String[] cmd) {
+        Process p = null;
+        try {
+            p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+            StringBuilder out = new StringBuilder();
+            String line;
+            int lines = 0;
+            while ((line = br.readLine()) != null && lines < 25) {
+                if (out.length() > 0) out.append("\n");
+                out.append(line.trim());
+                lines++;
+            }
+            p.waitFor();
+            return out.toString();
+        } catch (Throwable t) {
+            return "err(" + t.getMessage() + ")";
+        } finally {
+            if (p != null) p.destroy();
+        }
+    }
+
     private String runQuickShellRead(String[] cmd) {
         Process p = null;
         try {
-            p = Runtime.getRuntime().exec(cmd);
+            p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
             BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
             String line = br.readLine();
             p.waitFor();
@@ -1428,17 +1800,35 @@ public class MainActivity extends Activity {
     private String tryWritePortDetailed(String validatedSafePort, byte[] payload) {
         File f = new File(validatedSafePort);
         if (!f.exists()) return "not exists";
-        String suNote = "";
+        StringBuilder suNote = new StringBuilder();
         if (!f.canWrite()) {
-            Process proc = null;
-            try {
-                proc = Runtime.getRuntime().exec(new String[] { "su", "-c", "chmod 666 " + validatedSafePort });
-                int code = proc.waitFor();
-                if (code != 0) suNote = "su exit=" + code + "; ";
-            } catch (Throwable t) {
-                suNote = "su err=" + t.getMessage() + "; ";
-            } finally {
-                if (proc != null) proc.destroy();
+            String[] suBins = new String[] { "/system/xbin/su", "/system/bin/su", "su" };
+            for (String suBin : suBins) {
+                Process proc = null;
+                try {
+                    proc = new ProcessBuilder(suBin, "-c", "chmod 666 " + validatedSafePort)
+                        .redirectErrorStream(true)
+                        .start();
+                    BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream()));
+                    StringBuilder out = new StringBuilder();
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        if (out.length() > 0) out.append(" ");
+                        out.append(line.trim());
+                    }
+                    int code = proc.waitFor();
+                    if (code == 0 && f.canWrite()) {
+                        suNote.append("su(").append(suBin).append(")=ok; ");
+                        break;
+                    }
+                    suNote.append(suBin).append(" exit=").append(code);
+                    if (out.length() > 0) suNote.append(" [").append(out).append("]");
+                    suNote.append("; ");
+                } catch (Throwable t) {
+                    suNote.append(suBin).append(" err=").append(t.getMessage()).append("; ");
+                } finally {
+                    if (proc != null) proc.destroy();
+                }
             }
         }
         try (FileOutputStream fos = new FileOutputStream(f)) {
@@ -1446,7 +1836,7 @@ public class MainActivity extends Activity {
             fos.flush();
             return null;
         } catch (Throwable t) {
-            return suNote + t.getMessage();
+            return suNote.toString() + t.getMessage();
         }
     }
 
