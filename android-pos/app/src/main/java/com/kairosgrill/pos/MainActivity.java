@@ -649,14 +649,14 @@ public class MainActivity extends Activity {
         diagHeader.setPadding(0, dp(16), 0, dp(6));
         root.addView(diagHeader);
 
-        final String diagText = buildHardwareDiagnosticsSummary(optionalTechTrace);
+        final String[] diagTextHolder = new String[] { "جاري تحليل الطابعة وحزم النظام..." };
 
         Button copyDiagBtn = makeStyledButton("نسخ التشخيص الكامل (للمساعدة)", "#262B31", "#F4F5F6");
         copyDiagBtn.setOnClickListener(v -> {
             try {
                 ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                 if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("Kairos Diagnostics", diagText));
+                    cm.setPrimaryClip(ClipData.newPlainText("Kairos Diagnostics", diagTextHolder[0]));
                     Toast.makeText(MainActivity.this, "تم نسخ التقرير الكامل", Toast.LENGTH_SHORT).show();
                 }
             } catch (Throwable ignored) {
@@ -664,8 +664,8 @@ public class MainActivity extends Activity {
         });
         root.addView(copyDiagBtn);
 
-        TextView diagBody = new TextView(this);
-        diagBody.setText(diagText);
+        final TextView diagBody = new TextView(this);
+        diagBody.setText(diagTextHolder[0]);
         diagBody.setTextColor(Color.parseColor("#9CA3AF"));
         diagBody.setTextSize(10.5f);
         diagBody.setTypeface(Typeface.MONOSPACE);
@@ -678,6 +678,14 @@ public class MainActivity extends Activity {
         );
         diagLp.topMargin = dp(8);
         root.addView(diagBody, diagLp);
+
+        printExecutor.execute(() -> {
+            final String fullDiag = buildHardwareDiagnosticsSummary(optionalTechTrace);
+            mainHandler.post(() -> {
+                diagTextHolder[0] = fullDiag;
+                diagBody.setText(fullDiag);
+            });
+        });
 
         scrollView.addView(root);
         setContentView(scrollView);
@@ -1252,14 +1260,73 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String probeUsbDeviceInfoReadOnly(int vid, int pid) {
+        UsbDevice dev = findUsbDeviceByVidPid(vid, pid);
+        if (dev == null) return "not attached";
+        UsbManager usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+        if (usbManager == null) return "UsbManager null";
+        if (!usbManager.hasPermission(dev)) return "no permission";
+        UsbInterface iface = findUsbPrinterClassInterface(dev);
+        if (iface == null) return "no c=7 iface";
+        UsbEndpoint outEp = findBulkOutEndpoint(iface);
+        UsbEndpoint inEp = findBulkInEndpoint(iface);
+        UsbDeviceConnection conn = usbManager.openDevice(dev);
+        if (conn == null) return "openDevice null";
+        boolean claimed = false;
+        try {
+            claimed = conn.claimInterface(iface, true);
+            byte[] idBuf = new byte[256];
+            int idLen = conn.controlTransfer(0xA1, 0x00, 0, iface.getId(), idBuf, idBuf.length, 600);
+            String ieeeId = "none(" + idLen + ")";
+            if (idLen > 2) {
+                StringBuilder s = new StringBuilder();
+                for (int i = 2; i < idLen; i++) {
+                    int b = idBuf[i] & 0xFF;
+                    if (b >= 32 && b <= 126) s.append((char) b);
+                }
+                ieeeId = s.length() > 0 ? s.toString() : ("rawLen=" + idLen);
+            }
+            byte[] stBuf = new byte[1];
+            int stLen = conn.controlTransfer(0xA1, 0x01, 0, iface.getId(), stBuf, 1, 600);
+            String portStatus = stLen > 0 ? String.format(Locale.US, "0x%02X", stBuf[0] & 0xFF) : ("err(" + stLen + ")");
+
+            String inReply = "no_in_ep";
+            if (outEp != null && inEp != null) {
+                byte[] dleEot = new byte[] { 0x10, 0x04, 0x01 };
+                int qOut = conn.bulkTransfer(outEp, dleEot, dleEot.length, 400);
+                byte[] rx = new byte[Math.max(64, inEp.getMaxPacketSize())];
+                int rLen = conn.bulkTransfer(inEp, rx, rx.length, 300);
+                if (rLen > 0) {
+                    StringBuilder hex = new StringBuilder("q=" + qOut + " rx=");
+                    for (int i = 0; i < Math.min(rLen, 16); i++) {
+                        hex.append(String.format(Locale.US, "%02X ", rx[i] & 0xFF));
+                    }
+                    inReply = hex.toString().trim();
+                } else {
+                    inReply = "q=" + qOut + " rx_timeout(" + rLen + ")";
+                }
+            }
+            return "claimed=" + claimed + " IEEE1284=" + ieeeId + " PortStatus=" + portStatus + " " + inReply;
+        } catch (Throwable t) {
+            return "err(" + t.getMessage() + ")";
+        } finally {
+            if (claimed) {
+                try {
+                    conn.releaseInterface(iface);
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                conn.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private String buildHardwareDiagnosticsSummary(String optionalTechTrace) {
         StringBuilder sb = new StringBuilder();
         sb.append("Model: ").append(Build.MODEL).append(" | Board: ").append(Build.BOARD).append("\n");
-        sb.append("WebView Pkg Installed: ").append(isSystemWebViewAvailable()).append("\n");
-        sb.append("Print Spooler Ready: ").append(isPrintManagerReady()).append("\n");
-
-        // PrintService packages
-        sb.append("Print Services: ");
+        sb.append("Print Spooler Ready: ").append(isPrintManagerReady()).append(" | Print Services: ");
         try {
             List<ResolveInfo> services = getPackageManager().queryIntentServices(
                 new Intent("android.printservice.PrintService"),
@@ -1279,84 +1346,14 @@ public class MainActivity extends Activity {
         }
         sb.append("\n");
 
-        // Non-AOSP & hardware/test/printer packages + their Services
-        sb.append("Vendor/Test Apps:\n");
-        try {
-            List<PackageInfo> pkgs = getPackageManager().getInstalledPackages(PackageManager.GET_SERVICES);
-            int count = 0;
-            for (PackageInfo pkg : pkgs) {
-                String n = pkg.packageName != null ? pkg.packageName : "";
-                String low = n.toLowerCase(Locale.US);
-                boolean isStock = low.startsWith("com.android.") || low.startsWith("com.google.")
-                    || low.startsWith("com.qualcomm.") || low.startsWith("org.codeaurora.");
-                boolean isInteresting = low.contains("print") || low.contains("pos") || low.contains("thermal")
-                    || low.contains("takeaway") || low.contains("torg") || low.contains("test")
-                    || low.contains("factory") || low.contains("diag") || low.contains("serial")
-                    || low.contains("quectel") || low.contains("hprt") || low.contains("sprt")
-                    || low.contains("webview") || low.contains("hardware") || low.contains("device");
-                if (!isStock || isInteresting) {
-                    sb.append(" - ").append(n);
-                    if (pkg.services != null && pkg.services.length > 0) {
-                        sb.append(" [svc:");
-                        for (int s = 0; s < pkg.services.length; s++) {
-                            if (s > 0) sb.append(",");
-                            ServiceInfo si = pkg.services[s];
-                            String sn = si.name != null ? si.name : "";
-                            if (sn.startsWith(n)) sn = sn.substring(n.length());
-                            sb.append(sn).append(si.exported ? "(exp)" : "");
-                        }
-                        sb.append("]");
-                    }
-                    sb.append("\n");
-                    count++;
-                }
-            }
-            if (count == 0) sb.append(" none\n");
-        } catch (Throwable t) {
-            sb.append(" err: ").append(t.getMessage()).append("\n");
-        }
+        // 1) Critical 03EB:2403 USB Printer Class probe (read-only status/ID)
+        sb.append("03EB:2403 Probe: ").append(probeUsbDeviceInfoReadOnly(0x03EB, 0x2403)).append("\n");
 
-        // System Binder Services
-        sb.append("SysServices: ");
-        try {
-            Class<?> sm = Class.forName("android.os.ServiceManager");
-            String[] svcs = (String[]) sm.getMethod("listServices").invoke(null);
-            if (svcs != null) {
-                int shown = 0;
-                for (String s : svcs) {
-                    if (s == null) continue;
-                    String low = s.toLowerCase(Locale.US);
-                    if (low.contains("print") || low.contains("pos") || low.contains("serial")
-                        || low.contains("uart") || low.contains("torg") || low.contains("takeaway")
-                        || low.contains("hard") || low.contains("misc") || low.contains("oem")
-                        || low.contains("vendor") || low.contains("qti") || low.contains("quectel")
-                        || low.contains("usb") || low.contains("tty")) {
-                        if (shown > 0) sb.append(", ");
-                        sb.append(s);
-                        shown++;
-                    }
-                }
-                if (shown == 0) sb.append("(total=").append(svcs.length).append(")");
-            }
-        } catch (Throwable t) {
-            sb.append("err");
-        }
-        sb.append("\n");
+        // 2) Critical Deep Inspect of Gronic KioskTest (dex + native .so)
+        inspectVendorPackage(sb, "com.gronic.kiosktest");
 
-        // /dev, su & UID inspection
-        sb.append("id: ").append(runQuickShellRead(new String[] { "id" })).append("\n");
-        sb.append("su perms:\n").append(runQuickShellMultiLine(new String[] {
-            "ls", "-l", "/system/xbin/su", "/system/bin/su"
-        })).append("\n");
-        sb.append("su check: ").append(new File("/system/xbin/su").exists() ? "/system/xbin/su " : "")
-            .append(new File("/system/bin/su").exists() ? "/system/bin/su " : "")
-            .append(runQuickShellRead(new String[] { "getenforce" })).append("\n");
-        sb.append("tty/usb nodes:\n").append(runQuickShellMultiLine(new String[] {
-            "sh", "-c", "ls -l /dev/ttyHSL* /dev/ttyHS* /dev/ttyS* /dev/usb/* 2>/dev/null"
-        })).append("\n");
-
-        // All attached USB Host devices + interfaces
-        sb.append("USB Interfaces:\n");
+        // 3) USB, /dev, su & UID inspection
+        sb.append("\nUSB Interfaces:\n");
         try {
             UsbManager usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
             if (usbManager == null || usbManager.getDeviceList().isEmpty()) {
@@ -1396,9 +1393,11 @@ public class MainActivity extends Activity {
             sb.append(" err\n");
         }
 
-        // Deep inspect Gronic KioskTest & Takeaway Launcher packages (read-only)
-        inspectVendorPackage(sb, "com.gronic.kiosktest");
-        inspectVendorPackage(sb, "com.takeaway.updaterlauncher");
+        sb.append("id: ").append(runQuickShellRead(new String[] { "id" })).append("\n");
+        sb.append("su perms: ").append(runQuickShellRead(new String[] { "ls", "-l", "/system/xbin/su" })).append("\n");
+        sb.append("tty/usb nodes:\n").append(runQuickShellMultiLine(new String[] {
+            "sh", "-c", "ls -l /dev/ttyHSL* /dev/ttyHS* /dev/ttyS* /dev/usb/* 2>/dev/null"
+        })).append("\n");
 
         // System libs/framework clues
         sb.append("Sys Libs/Fw: ");
@@ -1422,6 +1421,43 @@ public class MainActivity extends Activity {
         }
         sb.append(sysClues.isEmpty() ? "none" : TextUtils.join(", ", sysClues)).append("\n");
 
+        // 4) Vendor/Test Apps (at bottom so critical clues stay on top)
+        sb.append("\nVendor/Test Apps:\n");
+        try {
+            List<PackageInfo> pkgs = getPackageManager().getInstalledPackages(PackageManager.GET_SERVICES);
+            int count = 0;
+            for (PackageInfo pkg : pkgs) {
+                String n = pkg.packageName != null ? pkg.packageName : "";
+                String low = n.toLowerCase(Locale.US);
+                boolean isStock = low.startsWith("com.android.") || low.startsWith("com.google.")
+                    || low.startsWith("com.qualcomm.") || low.startsWith("org.codeaurora.");
+                boolean isInteresting = low.contains("print") || low.contains("pos") || low.contains("thermal")
+                    || low.contains("takeaway") || low.contains("torg") || low.contains("test")
+                    || low.contains("factory") || low.contains("diag") || low.contains("serial")
+                    || low.contains("quectel") || low.contains("hprt") || low.contains("sprt")
+                    || low.contains("webview") || low.contains("hardware") || low.contains("device");
+                if (!isStock || isInteresting) {
+                    sb.append(" - ").append(n);
+                    if (pkg.services != null && pkg.services.length > 0) {
+                        sb.append(" [svc:");
+                        for (int s = 0; s < pkg.services.length; s++) {
+                            if (s > 0) sb.append(",");
+                            ServiceInfo si = pkg.services[s];
+                            String sn = si.name != null ? si.name : "";
+                            if (sn.startsWith(n)) sn = sn.substring(n.length());
+                            sb.append(sn).append(si.exported ? "(exp)" : "");
+                        }
+                        sb.append("]");
+                    }
+                    sb.append("\n");
+                    count++;
+                }
+            }
+            if (count == 0) sb.append(" none\n");
+        } catch (Throwable t) {
+            sb.append(" err: ").append(t.getMessage()).append("\n");
+        }
+
         if (optionalTechTrace != null && !optionalTechTrace.trim().isEmpty()) {
             sb.append("\nLast Trace:\n").append(optionalTechTrace.trim());
         }
@@ -1443,34 +1479,9 @@ public class MainActivity extends Activity {
                 .append(" uid=").append(ai != null ? ai.uid : -1)
                 .append(" src=").append(ai != null ? ai.sourceDir : "null").append("\n");
 
-            if (pi.activities != null && pi.activities.length > 0) {
-                sb.append(" acts: ");
-                for (int i = 0; i < pi.activities.length; i++) {
-                    if (i > 0) sb.append(", ");
-                    ActivityInfo act = pi.activities[i];
-                    sb.append(act.name).append(act.exported ? "(exp)" : "");
-                }
-                sb.append("\n");
+            if (pi.requestedPermissions != null && pi.requestedPermissions.length > 0) {
+                sb.append(" perms: ").append(TextUtils.join(", ", pi.requestedPermissions)).append("\n");
             }
-            if (pi.receivers != null && pi.receivers.length > 0) {
-                sb.append(" rcvs: ");
-                for (int i = 0; i < pi.receivers.length; i++) {
-                    if (i > 0) sb.append(", ");
-                    ActivityInfo rcv = pi.receivers[i];
-                    sb.append(rcv.name).append(rcv.exported ? "(exp)" : "");
-                }
-                sb.append("\n");
-            }
-            if (pi.providers != null && pi.providers.length > 0) {
-                sb.append(" provs: ");
-                for (int i = 0; i < pi.providers.length; i++) {
-                    if (i > 0) sb.append(", ");
-                    ProviderInfo pv = pi.providers[i];
-                    sb.append(pv.authority).append(pv.exported ? "(exp)" : "");
-                }
-                sb.append("\n");
-            }
-
             if (ai != null && ai.sourceDir != null) {
                 inspectApkArchive(sb, ai.sourceDir);
             }
@@ -1481,78 +1492,150 @@ public class MainActivity extends Activity {
 
     private void inspectApkArchive(StringBuilder sb, String apkPath) {
         try (ZipFile zf = new ZipFile(apkPath)) {
-            List<String> nativeLibs = new ArrayList<>();
+            List<String> soPaths = new ArrayList<>();
+            List<String> dexPaths = new ArrayList<>();
             Enumeration<? extends ZipEntry> entries = zf.entries();
             while (entries.hasMoreElements()) {
                 ZipEntry entry = entries.nextElement();
                 String name = entry.getName();
                 if (name.endsWith(".so")) {
-                    nativeLibs.add(name);
+                    soPaths.add(name);
+                } else if (name.startsWith("classes") && name.endsWith(".dex")) {
+                    dexPaths.add(name);
                 }
             }
-            sb.append(" nativeLibs: ").append(nativeLibs.isEmpty() ? "none" : TextUtils.join(", ", nativeLibs)).append("\n");
 
-            ZipEntry dexEntry = zf.getEntry("classes.dex");
-            if (dexEntry != null) {
-                Set<String> clues = new LinkedHashSet<>();
-                byte[] buf = new byte[32768];
-                StringBuilder token = new StringBuilder();
-                try (InputStream is = zf.getInputStream(dexEntry)) {
-                    int n;
-                    while ((n = is.read(buf)) > 0) {
-                        for (int i = 0; i < n; i++) {
-                            int ch = buf[i] & 0xFF;
-                            if (ch >= 32 && ch <= 126) {
-                                if (token.length() < 140) {
-                                    token.append((char) ch);
-                                }
-                            } else {
-                                if (token.length() >= 4) {
-                                    String s = token.toString();
-                                    if (isInterestingHardwareString(s)) {
-                                        clues.add(s);
-                                        if (clues.size() >= 65) break;
-                                    }
-                                }
-                                token.setLength(0);
-                            }
-                        }
-                        if (clues.size() >= 65) break;
-                    }
+            // Scan armeabi-v7a native .so files (or fallback first .so) for JNI names, /dev paths & baud clues
+            Set<String> soClues = new LinkedHashSet<>();
+            for (String soName : soPaths) {
+                if (!soName.contains("armeabi-v7a") && !soName.contains("armeabi/")) {
+                    continue;
                 }
-                sb.append(" dexClues(").append(clues.size()).append("): ");
-                sb.append(clues.isEmpty() ? "none" : TextUtils.join(" | ", clues)).append("\n");
+                ZipEntry se = zf.getEntry(soName);
+                if (se != null) {
+                    scanZipEntryStrings(zf, se, soClues, 70, true);
+                }
             }
+            sb.append(" soClues(").append(soClues.size()).append("): ")
+                .append(soClues.isEmpty() ? "none" : TextUtils.join(" | ", soClues)).append("\n");
+
+            // Scan classes*.dex with strict noise filtering
+            Set<String> dexClues = new LinkedHashSet<>();
+            for (String dexName : dexPaths) {
+                ZipEntry de = zf.getEntry(dexName);
+                if (de != null) {
+                    scanZipEntryStrings(zf, de, dexClues, 120, false);
+                }
+            }
+            sb.append(" dexClues(").append(dexClues.size()).append("): ")
+                .append(dexClues.isEmpty() ? "none" : TextUtils.join(" | ", dexClues)).append("\n");
         } catch (Throwable t) {
             sb.append(" apkReadErr: ").append(t.getMessage()).append("\n");
         }
     }
 
-    private boolean isInterestingHardwareString(String s) {
-        String low = s.toLowerCase(Locale.US);
-        if (low.startsWith("com/google/") || low.startsWith("android/support/")
-            || low.startsWith("androidx/") || low.startsWith("com/android/")) {
-            return false;
+    private void scanZipEntryStrings(ZipFile zf, ZipEntry entry, Set<String> out, int limit, boolean isNativeSo) {
+        if (out.size() >= limit) return;
+        byte[] buf = new byte[32768];
+        StringBuilder token = new StringBuilder();
+        try (InputStream is = zf.getInputStream(entry)) {
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                for (int i = 0; i < n; i++) {
+                    int ch = buf[i] & 0xFF;
+                    if (ch >= 32 && ch <= 126) {
+                        if (token.length() < 150) {
+                            token.append((char) ch);
+                        }
+                    } else {
+                        if (token.length() >= 4) {
+                            String s = token.toString();
+                            boolean match = isNativeSo ? isInterestingNativeString(s) : isInterestingDexString(s);
+                            if (match) {
+                                out.add(s);
+                                if (out.size() >= limit) return;
+                            }
+                        }
+                        token.setLength(0);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
         }
-        return low.contains("/dev/")
-            || low.contains("tty")
-            || low.contains("03eb")
-            || low.contains("2403")
-            || low.contains("gronic")
-            || low.contains("libkiosk")
-            || low.contains("printer")
+    }
+
+    private boolean isInterestingNativeString(String s) {
+        String low = s.toLowerCase(Locale.US);
+        return low.contains("java_com_gronic")
+            || low.contains("/dev/")
+            || low.contains("ttyhs")
+            || low.contains("ttys")
+            || low.contains("ttyusb")
+            || low.contains("gpio")
+            || low.contains("i2c")
+            || low.contains("/sys/")
             || low.contains("baud")
             || low.contains("115200")
             || low.contains("38400")
             || low.contains("19200")
             || low.contains("9600")
             || low.contains("57600")
+            || low.contains("print")
+            || low.contains("serial")
+            || low.contains("03eb")
+            || low.contains("2403")
+            || low.contains("kiosk");
+    }
+
+    private boolean isInterestingDexString(String s) {
+        String low = s.toLowerCase(Locale.US);
+        if (low.contains("android/")
+            || low.contains("androidx/")
+            || low.contains("com/google/")
+            || low.contains("java/")
+            || low.contains("dalvik/")
+            || low.contains("printerdiscovery")
+            || low.contains("printservice")
+            || low.contains("printattributes")
+            || low.contains("printdocument")
+            || low.contains("printspooler")
+            || low.contains("printerinfo")
+            || low.contains("printerid")
+            || low.contains("printercapabilities")
+            || low.contains("historyprinter")
+            || low.contains("inputtype")
+            || low.contains("type")) {
+            return false;
+        }
+        return low.contains("gronic")
+            || low.contains("libkiosk")
+            || low.contains("/dev/")
+            || low.contains("ttyhs")
+            || low.contains("ttys")
+            || low.contains("ttyusb")
+            || low.contains("ttyacm")
+            || low.contains("03eb")
+            || low.contains("2403")
+            || low.contains("baud")
+            || low.contains("115200")
+            || low.contains("38400")
+            || low.contains("19200")
+            || low.contains("9600")
+            || low.contains("57600")
+            || low.contains("230400")
+            || low.contains("460800")
             || low.contains("serialport")
             || low.contains("serial_port")
-            || low.contains("escpos")
+            || low.contains("serialmanager")
             || low.contains("hostcommunicator")
+            || low.contains("accessorycommunicator")
+            || low.contains("printer connected")
             || low.contains("fw:")
-            || low.contains("thermal");
+            || low.contains("escpos")
+            || low.contains("dither")
+            || low.contains("gpio")
+            || low.contains("/sys/class/")
+            || (low.contains("printer") && !low.startsWith("android."));
     }
 
     private String runQuickShellMultiLine(String[] cmd) {
