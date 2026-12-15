@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   MapPin,
@@ -17,6 +17,7 @@ import {
   ShieldCheck,
   LogIn,
   LogOut,
+  Megaphone,
   User as UserIcon,
   LayoutGrid,
 } from 'lucide-react';
@@ -42,7 +43,12 @@ import { AdminDashboard } from '@/src/components/AdminDashboard';
 import { CustomerOrderTracker } from '@/src/components/CustomerOrderTracker';
 import { ManagementModal } from '@/src/components/ManagementModal';
 import { DatenschutzModal } from '@/src/components/DatenschutzModal';
-import { prefetchKitchenPublicKey } from '@/src/services/kairosFirebase';
+import {
+  PromoCampaignRecord,
+  isSafePromoVideoUrl,
+  prefetchKitchenPublicKey,
+  subscribePublicPromoCampaigns,
+} from '@/src/services/kairosFirebase';
 import {
   StaffRole,
   formatAuthErrorMessage,
@@ -173,11 +179,19 @@ export default function App() {
     if (typeof window === 'undefined') return null;
     return localStorage.getItem('kairos_active_order_id');
   });
+  const [promoCampaigns, setPromoCampaigns] = useState<PromoCampaignRecord[]>([]);
+  const handleCloseIntroVideo = useCallback(() => setShowIntroVideo(false), []);
 
   useEffect(() => {
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
   }, [lang]);
+
+  useEffect(() => {
+    return subscribePublicPromoCampaigns((campaigns) => {
+      setPromoCampaigns(campaigns);
+    });
+  }, []);
 
   useEffect(() => {
     return subscribeAuthSession(
@@ -591,6 +605,95 @@ export default function App() {
             </div>
           </div>
         </section>
+
+        {/* Live Storefront Announcements & Offers (from Admin "إعلان أو عرض") */}
+        {promoCampaigns.length > 0 && (
+          <section
+            id="promotions"
+            className="max-w-[1280px] mx-auto px-4 sm:px-6 pt-10 pb-2 space-y-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-[12px] bg-[#FF8000]/15 border border-[#FF8000]/40 text-[#FF8000] flex items-center justify-center shrink-0">
+                  <Megaphone className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="font-display text-[20px] sm:text-[24px] font-extrabold text-[#F4F5F6]">
+                    {lang === 'ar' ? 'أحدث الإعلانات والعروض' : 'Aktuelle Angebote & Ankündigungen'}
+                  </h2>
+                  <p className="text-[12px] text-[#A3ACB3]">
+                    {lang === 'ar'
+                      ? 'عروض حصرية ومباشرة من مطعم كايروس غريل'
+                      : 'Aktuelle Aktionen direkt von Kairos Grill'}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {promoCampaigns.map((promo) => {
+                const hasSafeVideo = Boolean(promo.videoUrl) && isSafePromoVideoUrl(promo.videoUrl);
+                const headline =
+                  lang === 'ar' ? promo.titleAr : promo.titleDe || promo.titleAr;
+                const body =
+                  lang === 'ar' ? promo.messageAr : promo.messageDe || promo.messageAr;
+                return (
+                  <article
+                    key={promo.id}
+                    className="bg-[#14171A] rounded-[16px] border border-[#FF8000]/45 shadow-[0_10px_28px_rgba(0,0,0,0.4)] overflow-hidden grid grid-cols-1 sm:grid-cols-12"
+                  >
+                    {hasSafeVideo && (
+                      <div className="sm:col-span-5 bg-[#0B0D0F] flex items-center justify-center border-b sm:border-b-0 sm:border-e border-[#262B31]">
+                        <video
+                          src={promo.videoUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          className="w-full max-h-[340px] sm:h-full object-cover"
+                        />
+                      </div>
+                    )}
+                    <div
+                      className={`${
+                        hasSafeVideo ? 'sm:col-span-7' : 'sm:col-span-12'
+                      } p-5 flex flex-col justify-between gap-4`}
+                    >
+                      <div className="space-y-2">
+                        <p className="text-[11px] font-extrabold text-[#FF8000]">
+                          {promo.campaignType === 'offer'
+                            ? lang === 'ar'
+                              ? 'عرض خاص'
+                              : 'Sonderangebot'
+                            : lang === 'ar'
+                              ? 'إعلان'
+                              : 'Ankündigung'}
+                        </p>
+                        <h3 className="font-display text-[18px] sm:text-[20px] font-extrabold text-[#F4F5F6] leading-snug">
+                          {headline}
+                        </h3>
+                        {body && (
+                          <p className="text-[13.5px] text-[#A3ACB3] leading-relaxed whitespace-pre-wrap">
+                            {body}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-[#262B31]">
+                        <a
+                          href="#menu"
+                          className="h-10 px-4 rounded-[10px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[12.5px] font-bold inline-flex items-center gap-1.5 transition-colors"
+                        >
+                          <Utensils className="w-3.5 h-3.5" />
+                          <span>{lang === 'ar' ? 'اطلب الآن' : 'Jetzt bestellen'}</span>
+                        </a>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* Video Showcase Section */}
         <VideoShowcase
@@ -1078,6 +1181,7 @@ export default function App() {
         }}
         onOpenDatenschutz={() => setIsDatenschutzOpen(true)}
         defaultCustomerName={authSession.user?.displayName || ''}
+        defaultCustomerEmail={authSession.user?.email || ''}
         lang={lang}
       />
 
@@ -1169,8 +1273,9 @@ export default function App() {
 
       <IntroVideoModal
         isOpen={showIntroVideo}
-        onClose={() => setShowIntroVideo(false)}
+        onClose={handleCloseIntroVideo}
         lang={lang}
+        campaign={promoCampaigns.find((p) => p.showOnStartup) ?? null}
       />
 
       <OfflineIndicator lang={lang} />

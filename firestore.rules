@@ -503,5 +503,163 @@ service cloud.firestore {
         hasValidAdminProof(incoming().lastActionId, 'complaint', complaintId, incoming().status);
       allow delete: if false;
     }
+
+    function isValidCustomerContact(data) {
+      return data.keys().hasAll([
+          'shopId',
+          'piiEncrypted',
+          'encryptedPii',
+          'customerName',
+          'customerPhone',
+          'customerEmail',
+          'source',
+          'lastOrderNumber',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'shopId',
+          'piiEncrypted',
+          'encryptedPii',
+          'customerName',
+          'customerPhone',
+          'customerEmail',
+          'source',
+          'lastOrderNumber',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.shopId == 'kairos_rostock' &&
+        data.piiEncrypted is bool &&
+        data.encryptedPii is string &&
+        data.encryptedPii.size() <= 16000 &&
+        data.customerName is string &&
+        data.customerName.size() >= 1 &&
+        data.customerName.size() <= 80 &&
+        data.customerPhone is string &&
+        data.customerPhone.size() <= 32 &&
+        data.customerEmail is string &&
+        data.customerEmail.size() <= 160 &&
+        data.source in ['order', 'manual'] &&
+        data.lastOrderNumber is string &&
+        data.lastOrderNumber.size() <= 32 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isSafeVideoUrl(url) {
+      return url is string &&
+        url.size() <= 1000 &&
+        (url == '' || url.matches('^(https?://|/assets/)[a-zA-Z0-9_\\-./?=&%:+~#]+$'));
+    }
+
+    function isValidPromoCampaign(data) {
+      return data.keys().hasAll([
+          'shopId',
+          'campaignType',
+          'titleAr',
+          'titleDe',
+          'messageAr',
+          'messageDe',
+          'videoUrl',
+          'active',
+          'showOnStartup',
+          'createdByUid',
+          'createdByEmail',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'shopId',
+          'campaignType',
+          'titleAr',
+          'titleDe',
+          'messageAr',
+          'messageDe',
+          'videoUrl',
+          'active',
+          'showOnStartup',
+          'createdByUid',
+          'createdByEmail',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.shopId == 'kairos_rostock' &&
+        data.campaignType in ['announcement', 'offer'] &&
+        data.titleAr is string &&
+        data.titleAr.size() >= 1 &&
+        data.titleAr.size() <= 140 &&
+        data.titleDe is string &&
+        data.titleDe.size() <= 140 &&
+        data.messageAr is string &&
+        data.messageAr.size() <= 1000 &&
+        data.messageDe is string &&
+        data.messageDe.size() <= 1000 &&
+        isSafeVideoUrl(data.videoUrl) &&
+        data.active is bool &&
+        data.showOnStartup is bool &&
+        data.createdByUid is string &&
+        data.createdByUid.size() >= 3 &&
+        data.createdByUid.size() <= 128 &&
+        data.createdByEmail is string &&
+        data.createdByEmail.size() >= 3 &&
+        data.createdByEmail.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /customerContacts/{contactId} {
+      allow get: if isSignedIn() &&
+        isValidId(contactId) &&
+        contactId.size() >= 20 &&
+        existing().shopId == 'kairos_rostock' &&
+        isStaff();
+      allow list: if isStaff() && resource.data.shopId == 'kairos_rostock';
+      allow create: if isValidId(contactId) &&
+        contactId.size() >= 20 &&
+        isValidCustomerContact(incoming()) &&
+        (incoming().source == 'order' || isStaff()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() &&
+        isValidId(contactId) &&
+        contactId.size() >= 20 &&
+        existing().shopId == 'kairos_rostock' &&
+        isStaff();
+    }
+
+    match /promoCampaigns/{campaignId} {
+      allow get: if isValidId(campaignId) &&
+        campaignId.size() >= 16 &&
+        existing().shopId == 'kairos_rostock' &&
+        (existing().active == true || isStaff());
+      allow list: if (resource.data.shopId == 'kairos_rostock' && resource.data.active == true) ||
+        (isStaff() && resource.data.shopId == 'kairos_rostock');
+      allow create: if isSignedIn() &&
+        isValidId(campaignId) &&
+        campaignId.size() >= 16 &&
+        isValidPromoCampaign(incoming()) &&
+        isStaff() &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdByEmail == request.auth.token.email.lower() &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isValidId(campaignId) &&
+        campaignId.size() >= 16 &&
+        isValidPromoCampaign(incoming()) &&
+        isStaff() &&
+        incoming().shopId == existing().shopId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdByEmail == existing().createdByEmail &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isSignedIn() &&
+        isValidId(campaignId) &&
+        campaignId.size() >= 16 &&
+        existing().shopId == 'kairos_rostock' &&
+        isStaff();
+    }
   }
 }

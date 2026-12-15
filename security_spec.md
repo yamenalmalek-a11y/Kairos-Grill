@@ -10,6 +10,8 @@
 4. **Write-Only Admin Proof Verification**: `/adminProofs/{proofId}` is strictly write-only (`allow read: if false`). Updating `/orders`, `/orderTracking`, `/complaints`, or `/kitchenVault/rostock` requires both `isStaff()` (or `isOwner()` for vault rotation) and an atomic batch write creating an `adminProofs` document whose `hashing.sha256(adminSecret).toBase64()` matches `/kitchenVault/rostock.adminSecretHash`.
 5. **Non-PII Customer Order Tracking**: Customers track live order status via `/orderTracking/{orderId}` with a high-entropy random ID (`size() >= 20`). Collection `list` on `/orderTracking` is forbidden (`allow list: if false`).
 6. **Atomic Order Dispatch**: Creating `/orders/{orderId}` requires `existsAfter(/orderTracking/{orderId})` and vice versa.
+7. **E2EE Encrypted Customer Contacts**: Customer emails and phone numbers captured at checkout or added by staff are encrypted with RSA-OAEP-256 + AES-256-GCM in `/customerContacts/{contactId}`. Only `isStaff()` can read, list, or delete contact records; guests can only create checkout records (`source == 'order'`) with high-entropy IDs and cannot read or overwrite existing entries.
+8. **Staff-Published Announcements & Offers**: `/promoCampaigns/{campaignId}` allows public reads only for `active == true` storefront records with validated `https://`, `http://`, or `/assets/` video URLs; creation, updates, and deletion are strictly gated to `isStaff()`.
 
 ## 2. Adversarial Test Vectors ("Dirty Dozen")
 1. **Email Spoofing Attack**: Signed-in user with `email: "yamenalmalek@gmail.com"` and `email_verified: false` attempts to list `/orders` or create `/supervisors/sup_test` -> `PERMISSION_DENIED`.

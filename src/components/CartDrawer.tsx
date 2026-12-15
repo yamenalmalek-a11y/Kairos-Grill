@@ -39,6 +39,7 @@ interface CartDrawerProps {
   onOrderCreated: (orderId: string) => void;
   onOpenDatenschutz?: () => void;
   defaultCustomerName?: string;
+  defaultCustomerEmail?: string;
   lang: 'ar' | 'de';
 }
 
@@ -82,6 +83,7 @@ export function CartDrawer({
   onOrderCreated,
   onOpenDatenschutz,
   defaultCustomerName = '',
+  defaultCustomerEmail = '',
   lang,
 }: CartDrawerProps) {
   const paymentLink = KAIROS_INFO.defaultPaymentLink;
@@ -92,6 +94,7 @@ export function CartDrawer({
 
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
+  const [customerEmail, setCustomerEmail] = useState('');
   const [orderMode, setOrderMode] = useState<'delivery' | 'pickup'>('delivery');
   const [address, setAddress] = useState('');
   const [gpsCoords, setGpsCoords] = useState<{ lat: number; lng: number } | null>(null);
@@ -133,6 +136,11 @@ export function CartDrawer({
     if (!defaultCustomerName) return;
     setCustomerName((prev) => (prev.trim() ? prev : defaultCustomerName));
   }, [defaultCustomerName]);
+
+  useEffect(() => {
+    if (!defaultCustomerEmail) return;
+    setCustomerEmail((prev) => (prev.trim() ? prev : defaultCustomerEmail));
+  }, [defaultCustomerEmail]);
 
   useEffect(() => {
     if (isOpen && cart.length > 0) {
@@ -497,6 +505,15 @@ export function CartDrawer({
       );
       return;
     }
+    const trimmedEmail = customerEmail.trim();
+    if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setFormError(
+        lang === 'ar'
+          ? 'يرجى إدخال بريد إلكتروني صحيح أو تركه فارغاً'
+          : 'Bitte geben Sie eine gültige E-Mail-Adresse ein.'
+      );
+      return;
+    }
     if (orderMode === 'delivery' && !address.trim()) {
       setFormError(
         lang === 'ar'
@@ -517,6 +534,7 @@ export function CartDrawer({
       orderNumber,
       customerName: customerName.trim(),
       customerPhone: customerPhone.trim(),
+      customerEmail: trimmedEmail,
       orderMode,
       address: address.trim(),
       gpsCoords: resolvedCoords,
@@ -535,6 +553,7 @@ export function CartDrawer({
         orderNumber,
         customerName: customerName.trim(),
         customerPhone: customerPhone.trim(),
+        customerEmail: trimmedEmail,
         orderMode,
         address: address.trim(),
         gpsCoords: resolvedCoords,
@@ -944,6 +963,22 @@ export function CartDrawer({
                     placeholder="0176 ..."
                     dir="ltr"
                     className="w-full h-11 px-3.5 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:border-[#FF8000] focus:outline-none text-[13px] tabular-nums"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[12px] font-semibold text-[#F4F5F6] mb-1">
+                    {lang === 'ar'
+                      ? 'البريد الإلكتروني (للعروض وتأكيد الطلب)'
+                      : 'E-Mail-Adresse (für Angebote & Bestätigung)'}
+                  </label>
+                  <input
+                    type="email"
+                    value={customerEmail}
+                    onChange={(e) => setCustomerEmail(e.target.value)}
+                    placeholder="name@example.com"
+                    dir="ltr"
+                    className="w-full h-11 px-3.5 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:border-[#FF8000] focus:outline-none text-[13px]"
                   />
                 </div>
 

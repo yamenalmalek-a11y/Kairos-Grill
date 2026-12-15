@@ -13,7 +13,9 @@ import {
   Lock,
   LogIn,
   LogOut,
+  Mail,
   MapPin,
+  Megaphone,
   MessageCircle,
   MessageSquareWarning,
   PauseCircle,
@@ -51,14 +53,18 @@ import {
   ComplaintCategory,
   ComplaintRecord,
   ComplaintStatus,
+  CustomerContactRecord,
   OrderRecord,
   OrderStatus,
+  PromoCampaignRecord,
   deleteOrderRecord,
   fetchKitchenVault,
   initializeKitchenVault,
   rotateKitchenPin,
   subscribeAdminComplaints,
+  subscribeAdminCustomerContacts,
   subscribeAdminOrders,
+  subscribeAdminPromoCampaigns,
   updateComplaintStatus,
   updateOrderStatus,
   verifyAndUnlockKitchenVault,
@@ -77,6 +83,7 @@ import {
   ThermalReceiptModal,
   ThermalReceiptSlip,
 } from '@/src/components/ThermalReceiptModal';
+import { AdminPromotionsSection } from '@/src/components/AdminPromotionsSection';
 
 interface AdminDashboardProps {
   lang: 'ar' | 'de';
@@ -84,7 +91,13 @@ interface AdminDashboardProps {
   onExitAdmin: () => void;
 }
 
-type LauncherSection = 'launcher' | 'orders' | 'complaints' | 'supervisors' | 'settings';
+type LauncherSection =
+  | 'launcher'
+  | 'orders'
+  | 'complaints'
+  | 'promotions'
+  | 'supervisors'
+  | 'settings';
 
 const STORAGE_KEY = 'kairos_tablet_creds_v1';
 
@@ -205,6 +218,8 @@ export function AdminDashboard({
   const [repeatRingPending, setRepeatRingPending] = useState(true);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [complaints, setComplaints] = useState<ComplaintRecord[]>([]);
+  const [customerContacts, setCustomerContacts] = useState<CustomerContactRecord[]>([]);
+  const [promoCampaigns, setPromoCampaigns] = useState<PromoCampaignRecord[]>([]);
   const [supervisors, setSupervisors] = useState<SupervisorRecord[]>([]);
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
   const [updatingComplaintId, setUpdatingComplaintId] = useState<string | null>(null);
@@ -277,6 +292,8 @@ export function AdminDashboard({
         if (next.role !== 'owner' && next.role !== 'supervisor') {
           setOrders([]);
           setComplaints([]);
+          setCustomerContacts([]);
+          setPromoCampaigns([]);
           setSupervisors([]);
           initialOrdersLoadedRef.current = false;
           seenOrderIdsRef.current.clear();
@@ -497,6 +514,21 @@ export function AdminDashboard({
       }
     );
 
+    const unsubContacts = subscribeAdminCustomerContacts(
+      credentials.privateKey,
+      (incomingContacts) => {
+        setCustomerContacts(incomingContacts);
+      },
+      () => {}
+    );
+
+    const unsubPromos = subscribeAdminPromoCampaigns(
+      (incomingPromos) => {
+        setPromoCampaigns(incomingPromos);
+      },
+      () => {}
+    );
+
     let unsubSupervisors = () => {};
     if (isOwner) {
       unsubSupervisors = subscribeSupervisors(
@@ -508,6 +540,8 @@ export function AdminDashboard({
     return () => {
       unsubOrders();
       unsubComplaints();
+      unsubContacts();
+      unsubPromos();
       unsubSupervisors();
     };
   }, [isStaffAuthorized, isOwner, credentials, syncEpoch]);
@@ -1512,6 +1546,32 @@ export function AdminDashboard({
                 </div>
               </button>
 
+              {/* Tile 2b: Announcements & Offers + Customer Contacts */}
+              <button
+                type="button"
+                onClick={() => setActiveSection('promotions')}
+                className="min-h-[124px] p-4 rounded-[16px] bg-[#14171A] hover:bg-[#1C2024] border border-[#262B31] text-start flex flex-col justify-between transition-colors"
+              >
+                <div className="flex items-center justify-between w-full">
+                  <div className="w-10 h-10 rounded-[12px] bg-[#FF8000]/15 border border-[#FF8000]/35 text-[#FF8000] flex items-center justify-center shrink-0">
+                    <Megaphone className="w-5 h-5" />
+                  </div>
+                  <span className="font-display text-[22px] font-extrabold text-[#F4F5F6] tabular-nums">
+                    {promoCampaigns.filter((p) => p.active).length}
+                  </span>
+                </div>
+                <div>
+                  <p className="font-display text-[14px] font-extrabold text-[#F4F5F6]">
+                    {lang === 'ar' ? 'إعلان أو عرض' : 'Ankündigung / Angebot'}
+                  </p>
+                  <p className="text-[11px] text-[#A3ACB3] mt-0.5 tabular-nums">
+                    {lang === 'ar'
+                      ? `${customerContacts.length} جهة اتصال مسجلة`
+                      : `${customerContacts.length} Kontakte`}
+                  </p>
+                </div>
+              </button>
+
               {/* Tile 3: Supervisors (Owner ONLY) */}
               {isOwner && (
                 <button
@@ -1749,6 +1809,16 @@ export function AdminDashboard({
                               <Phone className="w-3.5 h-3.5" />
                               <span>{order.customerPhone}</span>
                             </a>
+                            {order.customerEmail && (
+                              <a
+                                href={`mailto:${encodeURIComponent(order.customerEmail)}`}
+                                className="flex items-center gap-1.5 text-[12px] font-semibold text-[#60A5FA] hover:underline break-all"
+                                dir="ltr"
+                              >
+                                <Mail className="w-3.5 h-3.5 shrink-0" />
+                                <span>{order.customerEmail}</span>
+                              </a>
+                            )}
                           </div>
 
                           <div className="space-y-1">
@@ -2071,6 +2141,16 @@ export function AdminDashboard({
               </div>
             )}
           </div>
+        )}
+
+        {/* Section 3b: Announcements, Offers & Customer Emails/Phones */}
+        {activeSection === 'promotions' && (
+          <AdminPromotionsSection
+            lang={lang}
+            orders={orders}
+            contacts={customerContacts}
+            campaigns={promoCampaigns}
+          />
         )}
 
         {/* Section 4: Supervisors Management (Owner ONLY) */}
@@ -2470,7 +2550,7 @@ export function AdminDashboard({
       >
         <div
           className={`max-w-[1280px] mx-auto h-full grid ${
-            isOwner ? 'grid-cols-5' : 'grid-cols-4'
+            isOwner ? 'grid-cols-6' : 'grid-cols-5'
           } items-center`}
         >
           <button
@@ -2518,6 +2598,17 @@ export function AdminDashboard({
               )}
             </div>
             <span>{lang === 'ar' ? 'الشكاوي' : 'Meldungen'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSection('promotions')}
+            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+              activeSection === 'promotions' ? 'text-[#FF8000]' : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
+            }`}
+          >
+            <Megaphone className="w-5 h-5" />
+            <span>{lang === 'ar' ? 'إعلان/عرض' : 'Werbung'}</span>
           </button>
 
           {isOwner && (

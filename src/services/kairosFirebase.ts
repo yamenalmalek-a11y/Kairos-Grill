@@ -11,11 +11,13 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
+import { getDownloadURL, ref as storageRef, uploadBytesResumable } from 'firebase/storage';
 import { CartEntry, CartTotals, getEntryUnitPrice } from '@/src/data/kairosData';
-import { OperationType, db, handleFirestoreError } from '@/src/firebase';
+import { OperationType, auth, db, handleFirestoreError, storage } from '@/src/firebase';
 import {
   KitchenVaultPayload,
   UnlockedKitchenCredentials,
@@ -37,6 +39,7 @@ const decryptedOrderCache = new Map<
     ciphertext: string;
     customerName: string;
     customerPhone: string;
+    customerEmail: string;
     address: string;
     gpsText: string;
     notes: string;
@@ -49,6 +52,16 @@ const decryptedComplaintCache = new Map<
     customerName: string;
     customerPhone: string;
     message: string;
+  }
+>();
+const decryptedContactCache = new Map<
+  string,
+  {
+    ciphertext: string;
+    customerName: string;
+    customerPhone: string;
+    customerEmail: string;
+    lastOrderNumber: string;
   }
 >();
 
@@ -97,6 +110,7 @@ export interface OrderRecord {
   encryptedPii: string;
   customerName: string;
   customerPhone: string;
+  customerEmail?: string;
   orderMode: 'delivery' | 'pickup';
   address: string;
   gpsText: string;
@@ -266,6 +280,7 @@ export async function createLiveOrder(params: {
   orderNumber: string;
   customerName: string;
   customerPhone: string;
+  customerEmail?: string;
   orderMode: 'delivery' | 'pickup';
   address: string;
   gpsCoords?: { lat: number; lng: number } | null;
@@ -275,6 +290,7 @@ export async function createLiveOrder(params: {
   totals: CartTotals;
 }): Promise<string> {
   const orderId = generateSecureId('ord');
+  const contactId = generateSecureId('cnt');
 
   const boundedItems: OrderItemPayload[] = params.items.slice(0, 50).map((entry) => ({
     dishId: entry.dish.id.slice(0, 64),
@@ -291,6 +307,7 @@ export async function createLiveOrder(params: {
 
   const cleanName = params.customerName.trim().slice(0, 80);
   const cleanPhone = params.customerPhone.trim().slice(0, 32);
+  const cleanEmail = (params.customerEmail || '').trim().toLowerCase().slice(0, 160);
   const cleanAddress =
     params.orderMode === 'pickup'
       ? 'Abholung vor Ort'
@@ -303,20 +320,29 @@ export async function createLiveOrder(params: {
   const publicKeyJwk = await getVaultPublicKeyJwkFast();
   let piiEncrypted = false;
   let encryptedPii = '';
+  let contactEncryptedPii = '';
 
   if (publicKeyJwk) {
     try {
       encryptedPii = await encryptPiiPayload(publicKeyJwk, {
         customerName: cleanName,
         customerPhone: cleanPhone,
+        customerEmail: cleanEmail,
         address: cleanAddress,
         gpsText,
         notes: cleanNotes,
+      });
+      contactEncryptedPii = await encryptPiiPayload(publicKeyJwk, {
+        customerName: cleanName,
+        customerPhone: cleanPhone,
+        customerEmail: cleanEmail,
+        lastOrderNumber: params.orderNumber.slice(0, 32),
       });
       piiEncrypted = true;
     } catch {
       piiEncrypted = false;
       encryptedPii = '';
+      contactEncryptedPii = '';
     }
   }
 
@@ -360,10 +386,24 @@ export async function createLiveOrder(params: {
     updatedAt: serverTimestamp(),
   };
 
+  const contactDocPayload = {
+    shopId: SHOP_ID,
+    piiEncrypted,
+    encryptedPii: contactEncryptedPii,
+    customerName: piiEncrypted ? 'Geschützt' : cleanName,
+    customerPhone: piiEncrypted ? '***' : cleanPhone,
+    customerEmail: piiEncrypted ? (cleanEmail ? '***' : '') : cleanEmail,
+    source: 'order' as const,
+    lastOrderNumber: params.orderNumber.slice(0, 32),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
   try {
     const batch = writeBatch(db);
     batch.set(doc(db, 'orders', orderId), orderDocPayload);
     batch.set(doc(db, 'orderTracking', orderId), trackingDocPayload);
+    batch.set(doc(db, 'customerContacts', contactId), contactDocPayload);
     await batch.commit();
     return orderId;
   } catch (error) {
@@ -384,6 +424,7 @@ export async function decryptOrderRecord(
       ...order,
       customerName: cached.customerName,
       customerPhone: cached.customerPhone,
+      customerEmail: cached.customerEmail,
       address: cached.address,
       gpsText: cached.gpsText,
       notes: cached.notes,
@@ -393,6 +434,7 @@ export async function decryptOrderRecord(
   const pii = await decryptPiiPayload<{
     customerName?: string;
     customerPhone?: string;
+    customerEmail?: string;
     address?: string;
     gpsText?: string;
     notes?: string;
@@ -402,6 +444,7 @@ export async function decryptOrderRecord(
   const resolved = {
     customerName: pii.customerName || order.customerName,
     customerPhone: pii.customerPhone || order.customerPhone,
+    customerEmail: pii.customerEmail || '',
     address: pii.address || order.address,
     gpsText: pii.gpsText ?? order.gpsText,
     notes: pii.notes ?? order.notes,
@@ -719,5 +762,371 @@ export async function updateComplaintStatus(
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+// ======================================================
+// CUSTOMER CONTACTS DIRECTORY (E2EE PROTECTED)
+// ======================================================
+
+export interface CustomerContactRecord {
+  id: string;
+  shopId: string;
+  piiEncrypted: boolean;
+  encryptedPii: string;
+  customerName: string;
+  customerPhone: string;
+  customerEmail: string;
+  source: 'order' | 'manual';
+  lastOrderNumber: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export function subscribeAdminCustomerContacts(
+  privateKey: CryptoKey,
+  onData: (contacts: CustomerContactRecord[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'customerContacts'),
+    where('shopId', '==', SHOP_ID),
+    limit(500)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const rawList: CustomerContactRecord[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<CustomerContactRecord, 'id'>),
+      }));
+
+      void Promise.all(
+        rawList.map(async (c) => {
+          if (!c.piiEncrypted || !c.encryptedPii) return c;
+          const cached = decryptedContactCache.get(c.id);
+          if (cached && cached.ciphertext === c.encryptedPii) {
+            return {
+              ...c,
+              customerName: cached.customerName,
+              customerPhone: cached.customerPhone,
+              customerEmail: cached.customerEmail,
+              lastOrderNumber: cached.lastOrderNumber,
+            };
+          }
+          const pii = await decryptPiiPayload<{
+            customerName?: string;
+            customerPhone?: string;
+            customerEmail?: string;
+            lastOrderNumber?: string;
+          }>(privateKey, c.encryptedPii);
+          if (!pii) return c;
+          const resolved = {
+            customerName: pii.customerName || c.customerName,
+            customerPhone: pii.customerPhone ?? '',
+            customerEmail: pii.customerEmail ?? '',
+            lastOrderNumber: pii.lastOrderNumber ?? c.lastOrderNumber,
+          };
+          decryptedContactCache.set(c.id, {
+            ciphertext: c.encryptedPii,
+            ...resolved,
+          });
+          return {
+            ...c,
+            ...resolved,
+          };
+        })
+      ).then((decrypted) => {
+        decrypted.sort((a, b) => {
+          const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : Date.now();
+          const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : Date.now();
+          return tb - ta;
+        });
+        onData(decrypted);
+      });
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'customerContacts');
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export async function createManualCustomerContact(params: {
+  customerName: string;
+  customerPhone: string;
+  customerEmail: string;
+}): Promise<string> {
+  const contactId = generateSecureId('cnt');
+  const cleanName = params.customerName.trim().slice(0, 80) || 'Kunde';
+  const cleanPhone = params.customerPhone.trim().slice(0, 32);
+  const cleanEmail = params.customerEmail.trim().toLowerCase().slice(0, 160);
+
+  const publicKeyJwk = await getVaultPublicKeyJwkFast();
+  let piiEncrypted = false;
+  let encryptedPii = '';
+
+  if (publicKeyJwk) {
+    try {
+      encryptedPii = await encryptPiiPayload(publicKeyJwk, {
+        customerName: cleanName,
+        customerPhone: cleanPhone,
+        customerEmail: cleanEmail,
+        lastOrderNumber: '',
+      });
+      piiEncrypted = true;
+    } catch {
+      piiEncrypted = false;
+      encryptedPii = '';
+    }
+  }
+
+  try {
+    await setDoc(doc(db, 'customerContacts', contactId), {
+      shopId: SHOP_ID,
+      piiEncrypted,
+      encryptedPii,
+      customerName: piiEncrypted ? 'Geschützt' : cleanName,
+      customerPhone: piiEncrypted ? (cleanPhone ? '***' : '') : cleanPhone,
+      customerEmail: piiEncrypted ? (cleanEmail ? '***' : '') : cleanEmail,
+      source: 'manual',
+      lastOrderNumber: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return contactId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `customerContacts/${contactId}`);
+  }
+}
+
+export async function deleteCustomerContact(contactId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'customerContacts', contactId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `customerContacts/${contactId}`);
+  }
+}
+
+// ======================================================
+// PROMO CAMPAIGNS (ANNOUNCEMENTS & OFFERS + VIDEO)
+// ======================================================
+
+export type PromoCampaignType = 'announcement' | 'offer';
+
+export interface PromoCampaignRecord {
+  id: string;
+  shopId: string;
+  campaignType: PromoCampaignType;
+  titleAr: string;
+  titleDe: string;
+  messageAr: string;
+  messageDe: string;
+  videoUrl: string;
+  active: boolean;
+  showOnStartup: boolean;
+  createdByUid: string;
+  createdByEmail: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+const SAFE_VIDEO_URL_REGEX = /^(https?:\/\/|\/assets\/)[a-zA-Z0-9_\-./?=&%:+~#]+$/;
+
+export function isSafePromoVideoUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return true;
+  if (trimmed.length > 1000) return false;
+  return SAFE_VIDEO_URL_REGEX.test(trimmed);
+}
+
+export async function uploadPromoVideoFile(
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<string> {
+  if (!file.type.startsWith('video/')) {
+    throw new Error('INVALID_VIDEO_TYPE');
+  }
+  if (file.size > 60 * 1024 * 1024) {
+    throw new Error('VIDEO_TOO_LARGE');
+  }
+  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'promo.mp4';
+  const filePath = `promo_videos/${Date.now()}_${safeName}`;
+  const fileRef = storageRef(storage, filePath);
+
+  return new Promise<string>((resolve, reject) => {
+    const task = uploadBytesResumable(fileRef, file, {
+      contentType: file.type || 'video/mp4',
+    });
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (onProgress && snapshot.totalBytes > 0) {
+          onProgress(Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
+        }
+      },
+      (err) => {
+        reject(err);
+      },
+      () => {
+        void getDownloadURL(task.snapshot.ref)
+          .then((downloadUrl) => resolve(downloadUrl))
+          .catch(reject);
+      }
+    );
+  });
+}
+
+export function subscribePublicPromoCampaigns(
+  onData: (campaigns: PromoCampaignRecord[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'promoCampaigns'),
+    where('shopId', '==', SHOP_ID),
+    where('active', '==', true),
+    limit(20)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: PromoCampaignRecord[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<PromoCampaignRecord, 'id'>),
+      }));
+      list.sort((a, b) => {
+        const ta = a.updatedAt?.toMillis ? a.updatedAt.toMillis() : Date.now();
+        const tb = b.updatedAt?.toMillis ? b.updatedAt.toMillis() : Date.now();
+        return tb - ta;
+      });
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'promoCampaigns');
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export function subscribeAdminPromoCampaigns(
+  onData: (campaigns: PromoCampaignRecord[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const q = query(collection(db, 'promoCampaigns'), where('shopId', '==', SHOP_ID), limit(50));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: PromoCampaignRecord[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<PromoCampaignRecord, 'id'>),
+      }));
+      list.sort((a, b) => {
+        const ta = a.updatedAt?.toMillis ? a.updatedAt.toMillis() : Date.now();
+        const tb = b.updatedAt?.toMillis ? b.updatedAt.toMillis() : Date.now();
+        return tb - ta;
+      });
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'promoCampaigns');
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export async function publishPromoCampaign(params: {
+  campaignType: PromoCampaignType;
+  titleAr: string;
+  titleDe?: string;
+  messageAr: string;
+  messageDe?: string;
+  videoUrl: string;
+  active: boolean;
+  showOnStartup: boolean;
+}): Promise<string> {
+  const user = auth.currentUser;
+  if (!user || !user.email) {
+    throw new Error('AUTH_REQUIRED');
+  }
+  const cleanVideoUrl = params.videoUrl.trim().slice(0, 1000);
+  if (!isSafePromoVideoUrl(cleanVideoUrl)) {
+    throw new Error('INVALID_VIDEO_URL');
+  }
+
+  const campaignId = generateSecureId('prm');
+  const cleanTitleAr = params.titleAr.trim().slice(0, 140) || 'عرض جديد من Kairos Grill';
+  const cleanTitleDe = (params.titleDe || params.titleAr).trim().slice(0, 140);
+  const cleanMessageAr = params.messageAr.trim().slice(0, 1000);
+  const cleanMessageDe = (params.messageDe || params.messageAr).trim().slice(0, 1000);
+
+  try {
+    await setDoc(doc(db, 'promoCampaigns', campaignId), {
+      shopId: SHOP_ID,
+      campaignType: params.campaignType,
+      titleAr: cleanTitleAr,
+      titleDe: cleanTitleDe,
+      messageAr: cleanMessageAr,
+      messageDe: cleanMessageDe,
+      videoUrl: cleanVideoUrl,
+      active: params.active,
+      showOnStartup: params.showOnStartup,
+      createdByUid: user.uid.slice(0, 128),
+      createdByEmail: user.email.trim().toLowerCase().slice(0, 160),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return campaignId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `promoCampaigns/${campaignId}`);
+  }
+}
+
+export async function updatePromoCampaignStatus(
+  campaign: PromoCampaignRecord,
+  updates: { active?: boolean; showOnStartup?: boolean }
+): Promise<void> {
+  const path = `promoCampaigns/${campaign.id}`;
+  try {
+    await updateDoc(doc(db, 'promoCampaigns', campaign.id), {
+      shopId: campaign.shopId,
+      campaignType: campaign.campaignType,
+      titleAr: campaign.titleAr,
+      titleDe: campaign.titleDe,
+      messageAr: campaign.messageAr,
+      messageDe: campaign.messageDe,
+      videoUrl: campaign.videoUrl,
+      active: updates.active ?? campaign.active,
+      showOnStartup: updates.showOnStartup ?? campaign.showOnStartup,
+      createdByUid: campaign.createdByUid,
+      createdByEmail: campaign.createdByEmail,
+      createdAt: campaign.createdAt ?? serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deletePromoCampaign(campaignId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'promoCampaigns', campaignId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `promoCampaigns/${campaignId}`);
   }
 }

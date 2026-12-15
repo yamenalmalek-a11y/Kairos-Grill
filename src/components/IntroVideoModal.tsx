@@ -1,18 +1,42 @@
 import { useEffect, useRef, useState } from 'react';
 import { Pause, Play, Utensils, Volume2, VolumeX, X } from 'lucide-react';
 import { KAIROS_ASSETS } from '@/src/data/kairosData';
+import { PromoCampaignRecord, isSafePromoVideoUrl } from '@/src/services/kairosFirebase';
 
 interface IntroVideoModalProps {
   isOpen: boolean;
   onClose: () => void;
   lang: 'ar' | 'de';
+  campaign?: PromoCampaignRecord | null;
 }
 
-export function IntroVideoModal({ isOpen, onClose, lang }: IntroVideoModalProps) {
+export function IntroVideoModal({ isOpen, onClose, lang, campaign }: IntroVideoModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   const [isMuted, setIsMuted] = useState(true);
   const [isPlaying, setIsPlaying] = useState(true);
   const [progress, setProgress] = useState(0);
+
+  const activeVideoSrc =
+    campaign?.videoUrl && isSafePromoVideoUrl(campaign.videoUrl)
+      ? campaign.videoUrl
+      : KAIROS_ASSETS.introVideo;
+
+  const activeTitle = campaign
+    ? lang === 'ar'
+      ? campaign.titleAr
+      : campaign.titleDe || campaign.titleAr
+    : lang === 'ar'
+      ? 'أهلاً بكم في كايروس غريل'
+      : 'Willkommen im Kairos Grill';
+
+  const activeMessage = campaign
+    ? lang === 'ar'
+      ? campaign.messageAr
+      : campaign.messageDe || campaign.messageAr
+    : '';
 
   useEffect(() => {
     if (!isOpen) return;
@@ -22,7 +46,7 @@ export function IntroVideoModal({ isOpen, onClose, lang }: IntroVideoModalProps)
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -44,7 +68,7 @@ export function IntroVideoModal({ isOpen, onClose, lang }: IntroVideoModalProps)
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isOpen, onClose]);
+  }, [isOpen, activeVideoSrc]);
 
   if (!isOpen) return null;
 
@@ -91,8 +115,9 @@ export function IntroVideoModal({ isOpen, onClose, lang }: IntroVideoModalProps)
         onClick={(e) => e.stopPropagation()}
       >
         <video
+          key={activeVideoSrc}
           ref={videoRef}
-          src={KAIROS_ASSETS.introVideo}
+          src={activeVideoSrc}
           autoPlay
           muted={isMuted}
           playsInline
@@ -107,7 +132,7 @@ export function IntroVideoModal({ isOpen, onClose, lang }: IntroVideoModalProps)
         />
 
         {/* Top Progress Bar & Header Scrim */}
-        <div className="relative z-10 bg-gradient-to-b from-black/80 via-black/35 to-transparent">
+        <div className="relative z-10 bg-gradient-to-b from-black/85 via-black/40 to-transparent">
           <div className="h-1 w-full bg-white/15">
             <div
               className="h-full bg-[#FF8000] transition-[width] duration-150"
@@ -118,10 +143,18 @@ export function IntroVideoModal({ isOpen, onClose, lang }: IntroVideoModalProps)
           <div className="p-3.5 flex items-center justify-between gap-3">
             <div className="min-w-0">
               <p className="text-[11px] font-bold text-[#FF8000] truncate">
-                Kairos Grill · Rostock
+                {campaign
+                  ? campaign.campaignType === 'offer'
+                    ? lang === 'ar'
+                      ? 'عرض خاص · Kairos Grill'
+                      : 'Sonderangebot · Kairos Grill'
+                    : lang === 'ar'
+                      ? 'إعلان · Kairos Grill'
+                      : 'Ankündigung · Kairos Grill'
+                  : 'Kairos Grill · Rostock'}
               </p>
               <p className="font-display text-[13px] font-bold text-white truncate">
-                {lang === 'ar' ? 'أهلاً بكم في كايروس غريل' : 'Willkommen im Kairos Grill'}
+                {activeTitle}
               </p>
             </div>
 
@@ -137,7 +170,13 @@ export function IntroVideoModal({ isOpen, onClose, lang }: IntroVideoModalProps)
         </div>
 
         {/* Bottom Scrim & Action Controls */}
-        <div className="relative z-10 p-4 bg-gradient-to-t from-black/90 via-black/55 to-transparent space-y-3">
+        <div className="relative z-10 p-4 bg-gradient-to-t from-black/92 via-black/60 to-transparent space-y-3">
+          {activeMessage && (
+            <p className="text-[12px] font-medium text-white/90 line-clamp-3 leading-relaxed">
+              {activeMessage}
+            </p>
+          )}
+
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"

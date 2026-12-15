@@ -432,6 +432,163 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CustomerContact": {
+      "title": "CustomerContact",
+      "description": "E2EE encrypted customer contact entry (name, phone, email) collected on order or added by staff for announcements and offers.",
+      "type": "object",
+      "properties": {
+        "shopId": {
+          "type": "string",
+          "enum": ["kairos_rostock"],
+          "description": "Restaurant channel identifier."
+        },
+        "piiEncrypted": {
+          "type": "boolean",
+          "description": "Whether customer contact fields are RSA-OAEP + AES-GCM encrypted."
+        },
+        "encryptedPii": {
+          "type": "string",
+          "maxLength": 16000,
+          "description": "Encrypted JSON payload containing customerName, customerPhone, customerEmail, lastOrderNumber."
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Masked placeholder when encrypted, or customer name."
+        },
+        "customerPhone": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Masked placeholder when encrypted, or customer phone."
+        },
+        "customerEmail": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Masked placeholder when encrypted, or customer email."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["order", "manual"],
+          "description": "Origin of contact entry."
+        },
+        "lastOrderNumber": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Related order reference if captured from checkout."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "shopId",
+        "piiEncrypted",
+        "encryptedPii",
+        "customerName",
+        "customerPhone",
+        "customerEmail",
+        "source",
+        "lastOrderNumber",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PromoCampaign": {
+      "title": "PromoCampaign",
+      "description": "Restaurant announcement or promotional offer with optional video published to the storefront and broadcast queue.",
+      "type": "object",
+      "properties": {
+        "shopId": {
+          "type": "string",
+          "enum": ["kairos_rostock"],
+          "description": "Restaurant channel identifier."
+        },
+        "campaignType": {
+          "type": "string",
+          "enum": ["announcement", "offer"],
+          "description": "Whether this item is an announcement or promotional offer."
+        },
+        "titleAr": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140,
+          "description": "Arabic headline."
+        },
+        "titleDe": {
+          "type": "string",
+          "maxLength": 140,
+          "description": "German headline."
+        },
+        "messageAr": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Arabic body text."
+        },
+        "messageDe": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "German body text."
+        },
+        "videoUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Safe https/http/local-asset video URL."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the announcement/offer is visible on the storefront."
+        },
+        "showOnStartup": {
+          "type": "boolean",
+          "description": "Whether this video/announcement opens on app startup."
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "description": "Firebase UID of creating staff member."
+        },
+        "createdByEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Email of creating staff member."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "shopId",
+        "campaignType",
+        "titleAr",
+        "titleDe",
+        "messageAr",
+        "messageDe",
+        "videoUrl",
+        "active",
+        "showOnStartup",
+        "createdByUid",
+        "createdByEmail",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -458,6 +615,14 @@
     "/complaints/{complaintId}": {
       "schema": { "$ref": "#/entities/Complaint" },
       "description": "Customer complaints submitted from the Feedback & Complaints modal."
+    },
+    "/customerContacts/{contactId}": {
+      "schema": { "$ref": "#/entities/CustomerContact" },
+      "description": "E2EE encrypted customer contact directory readable exclusively by verified staff."
+    },
+    "/promoCampaigns/{campaignId}": {
+      "schema": { "$ref": "#/entities/PromoCampaign" },
+      "description": "Announcements and promotional offers published by staff to the storefront."
     }
   }
 }
