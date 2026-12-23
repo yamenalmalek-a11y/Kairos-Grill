@@ -256,6 +256,8 @@ export function buildKairosPrintUri(
   const params = new URLSearchParams({
     data: escPos,
     text,
+    qr: getReceiptQrTarget(order),
+    w: paperWidth === '80mm' ? '80' : '58',
     job: `Kairos_${order.orderNumber}`,
   });
   if (target && target.trim().length > 0) {

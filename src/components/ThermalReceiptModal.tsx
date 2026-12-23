@@ -183,6 +183,7 @@ interface ThermalReceiptModalProps {
 declare global {
   interface Window {
     AndroidPrinter?: {
+      printSunmiReceipt?: (receiptText: string, qrData: string, paperWidthMm: number) => void;
       printHtml?: (htmlDocument: string, jobName: string, paperWidthMm: number) => void;
       printEscPosBase64?: (base64Bytes: string, preferredTarget: string) => void;
       getPrinterCapabilitiesJson?: () => string;
@@ -282,9 +283,27 @@ export function ThermalReceiptModal({
   const handleDirectEscPosPrint = (overrideTarget?: string) => {
     setPrintHint(null);
     const printer = window.AndroidPrinter;
-    if (!printer || typeof printer.printEscPosBase64 !== 'function') return;
+    if (!printer) return;
     const effectiveTarget = overrideTarget !== undefined ? overrideTarget : printerTarget;
+    const useSunmiApi =
+      (isSunmiCapable || effectiveTarget === 'sunmi:inner') &&
+      (!effectiveTarget || effectiveTarget === 'sunmi:inner') &&
+      typeof printer.printSunmiReceipt === 'function';
+
     try {
+      if (useSunmiApi && printer.printSunmiReceipt) {
+        const widthMm = paperWidth === '80mm' ? 80 : 58;
+        printer.printSunmiReceipt(receiptText, getReceiptQrTarget(order), widthMm);
+        setPrintHint({
+          text:
+            lang === 'ar'
+              ? 'تم إرسال الفاتورة عبر واجهة SUNMI المباشرة (printText).'
+              : 'Direkt über die SUNMI-Drucker-API (printText) gesendet.',
+        });
+        return;
+      }
+
+      if (typeof printer.printEscPosBase64 !== 'function') return;
       printer.printEscPosBase64(escPosBase64, effectiveTarget);
       setPrintHint({
         text: isSunmiCapable
@@ -310,7 +329,12 @@ export function ThermalReceiptModal({
     setPrintHint(null);
 
     const printer = window.AndroidPrinter;
-    if (isSunmiCapable && printer && typeof printer.printEscPosBase64 === 'function') {
+    if (
+      isSunmiCapable &&
+      printer &&
+      (typeof printer.printSunmiReceipt === 'function' ||
+        typeof printer.printEscPosBase64 === 'function')
+    ) {
       handleDirectEscPosPrint(printerTarget || 'sunmi:inner');
       return;
     }
@@ -747,8 +771,8 @@ export function ThermalReceiptModal({
                   ? 'تم ربط التطبيق بطابعة الجهاز — اضغط «طباعة مباشرة».'
                   : 'Mit dem Gerätedrucker verbunden — „Direktdruck“ nutzen.'
                 : lang === 'ar'
-                  ? 'للطباعة المدمجة بدون RawBT، افتح اللوحة من تطبيق Kairos Admin POS (نسخة 1.0.9+).'
-                  : 'Für Direktdruck ohne RawBT bitte die Kairos Admin POS App (v1.0.9+) öffnen.'}
+                  ? 'للطباعة المدمجة بدون RawBT، افتح اللوحة من تطبيق Kairos Admin POS (نسخة 1.0.10+).'
+                  : 'Für Direktdruck ohne RawBT bitte die Kairos Admin POS App (v1.0.10+) öffnen.'}
           </p>
         </div>
       </div>

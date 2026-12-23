@@ -95,6 +95,7 @@ import com.sunmi.peripheral.printer.InnerPrinterException;
 import com.sunmi.peripheral.printer.InnerPrinterManager;
 import com.sunmi.peripheral.printer.InnerResultCallback;
 import com.sunmi.peripheral.printer.SunmiPrinterService;
+import com.sunmi.peripheral.printer.WoyouConsts;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -152,6 +153,8 @@ public class MainActivity extends Activity {
     private TextView hubStatusView;
     private TextView hubTargetLabel;
     private String lastPendingPrintText;
+    private String lastPendingQrData;
+    private int lastPendingPaperWidthMm = 80;
     private String lastPendingJobName;
     private boolean isHubVisible = false;
     private boolean usbReceiverRegistered = false;
@@ -315,26 +318,199 @@ public class MainActivity extends Activity {
         return sunmiPrinterService;
     }
 
-    private String tryPrintViaSunmiInnerPrinter(byte[] payload) {
+    private void setSunmiBold(SunmiPrinterService service, boolean enabled) {
+        try {
+            service.setPrinterStyle(
+                WoyouConsts.ENABLE_BOLD,
+                enabled ? WoyouConsts.ENABLE : WoyouConsts.DISABLE
+            );
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private String decodeCp858Byte(int b) {
+        switch (b) {
+            case 0x84: return "ä";
+            case 0x94: return "ö";
+            case 0x81: return "ü";
+            case 0x8E: return "Ä";
+            case 0x99: return "Ö";
+            case 0x9A: return "Ü";
+            case 0xE1: return "ß";
+            case 0xD5: return "€";
+            case 0xF8: return "°";
+            case 0xFA: return "·";
+            default:
+                if (b == 0x0A || (b >= 0x20 && b <= 0x7E)) {
+                    return String.valueOf((char) b);
+                }
+                return "";
+        }
+    }
+
+    private String extractTextFromEscPosBytes(byte[] payload) {
+        if (payload == null || payload.length == 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (i < payload.length) {
+            int b = payload[i] & 0xFF;
+            if (b == 0x1B) {
+                // Skip ESC command sequence
+                if (i + 1 < payload.length) {
+                    int cmd = payload[i + 1] & 0xFF;
+                    if (cmd == 0x40) {
+                        i += 2; // ESC @
+                        continue;
+                    }
+                    if (cmd == 0x74 || cmd == 0x61 || cmd == 0x45 || cmd == 0x21 || cmd == 0x2D || cmd == 0x33 || cmd == 0x4D) {
+                        i += 3; // 3-byte ESC command
+                        continue;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if (b == 0x1D) {
+                // Skip GS command sequence
+                if (i + 1 < payload.length) {
+                    int cmd = payload[i + 1] & 0xFF;
+                    if (cmd == 0x56) {
+                        i += 4; // GS V m n (cut paper)
+                        continue;
+                    }
+                    if (cmd == 0x21 || cmd == 0x42 || cmd == 0x68 || cmd == 0x77 || cmd == 0x48) {
+                        i += 3; // 3-byte GS command
+                        continue;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if (b == 0x0D) {
+                i++;
+                continue;
+            }
+            sb.append(decodeCp858Byte(b));
+            i++;
+        }
+        return sb.toString().trim();
+    }
+
+    private String tryPrintViaSunmiInnerPrinter(byte[] payload, String preferredPlainText, String qrData, int paperWidthMm) {
         SunmiPrinterService service = ensureSunmiConnected(3500);
         if (service == null) {
             return "تعذر الاتصال بخدمة طابعة SUNMI الداخلية.";
         }
-        if (payload == null || payload.length == 0) {
+
+        String textToPrint = (preferredPlainText != null && !preferredPlainText.trim().isEmpty())
+            ? preferredPlainText
+            : extractTextFromEscPosBytes(payload);
+
+        if (textToPrint == null || textToPrint.trim().isEmpty()) {
             return "بيانات الفاتورة فارغة.";
         }
+
+        final float bodySize = paperWidthMm >= 75 ? 24f : 21f;
+        final float titleSize = paperWidthMm >= 75 ? 34f : 28f;
+        final float bigSize = paperWidthMm >= 75 ? 30f : 26f;
 
         final CountDownLatch done = new CountDownLatch(1);
         final AtomicBoolean succeeded = new AtomicBoolean(false);
         final StringBuilder errorMsg = new StringBuilder();
 
         try {
-            try {
-                service.printerInit(null);
-            } catch (Throwable ignored) {
+            service.printerInit(null);
+            setSunmiBold(service, false);
+            service.setAlignment(0, null);
+            service.setFontSize(bodySize, null);
+
+            String[] lines = textToPrint.replace("\r\n", "\n").replace("\r", "\n").split("\n");
+            boolean inHeader = true;
+
+            for (int idx = 0; idx < lines.length; idx++) {
+                String rawLine = lines[idx];
+                String trimmed = rawLine.trim();
+
+                if (trimmed.isEmpty()) {
+                    service.printText("\n", null);
+                    continue;
+                }
+
+                if (trimmed.startsWith("===")) {
+                    inHeader = false;
+                    setSunmiBold(service, false);
+                    service.setAlignment(1, null);
+                    service.setFontSize(bodySize, null);
+                    service.printText(rawLine + "\n", null);
+                    service.setAlignment(0, null);
+                    continue;
+                }
+
+                if (inHeader && idx == 0) {
+                    service.setAlignment(1, null);
+                    service.setFontSize(titleSize, null);
+                    setSunmiBold(service, true);
+                    service.printText(trimmed + "\n", null);
+                    setSunmiBold(service, false);
+                    service.setFontSize(bodySize, null);
+                    continue;
+                }
+
+                if (inHeader) {
+                    service.setAlignment(1, null);
+                    service.setFontSize(bodySize - 2f, null);
+                    service.printText(trimmed + "\n", null);
+                    continue;
+                }
+
+                if (trimmed.startsWith("BESTELLUNG #") || trimmed.startsWith("GESAMT")) {
+                    service.setAlignment(0, null);
+                    service.setFontSize(bigSize, null);
+                    setSunmiBold(service, true);
+                    service.printText(rawLine + "\n", null);
+                    setSunmiBold(service, false);
+                    service.setFontSize(bodySize, null);
+                    continue;
+                }
+
+                if (trimmed.startsWith("Vielen Dank") || trimmed.startsWith("Kairos Grill ·") || trimmed.startsWith("Kairos Grill -")) {
+                    service.setAlignment(1, null);
+                    service.setFontSize(bodySize, null);
+                    setSunmiBold(service, false);
+                    service.printText(trimmed + "\n", null);
+                    continue;
+                }
+
+                if (trimmed.startsWith("HINWEIS:") || trimmed.startsWith("TEST PRINT")) {
+                    service.setAlignment(0, null);
+                    service.setFontSize(bodySize, null);
+                    setSunmiBold(service, true);
+                    service.printText(rawLine + "\n", null);
+                    setSunmiBold(service, false);
+                    continue;
+                }
+
+                service.setAlignment(0, null);
+                service.setFontSize(bodySize, null);
+                setSunmiBold(service, false);
+                service.printText(rawLine + "\n", null);
             }
 
-            service.sendRAWData(payload, new InnerResultCallback() {
+            if (qrData != null && !qrData.trim().isEmpty()) {
+                try {
+                    service.printText("\n", null);
+                    service.setAlignment(1, null);
+                    service.printQRCode(qrData.trim(), 6, 1, null);
+                    service.setFontSize(bodySize - 3f, null);
+                    service.printText("QR: Adresse / Kontakt\n", null);
+                    service.setAlignment(0, null);
+                } catch (Throwable ignored) {
+                }
+            }
+
+            service.lineWrap(4, new InnerResultCallback() {
                 @Override
                 public void onRunResult(boolean isSuccess) {
                     if (isSuccess) {
@@ -376,7 +552,6 @@ public class MainActivity extends Activity {
                 return errorMsg.toString();
             }
             if (!finished) {
-                // On some Sunmi ROMs sendRAWData prints without firing onRunResult promptly
                 return null;
             }
             return "لم يتم تأكيد الطباعة من طابعة SUNMI.";
@@ -511,6 +686,8 @@ public class MainActivity extends Activity {
 
         String rawData = uri.getQueryParameter("data");
         String plainText = uri.getQueryParameter("text");
+        String qrParam = uri.getQueryParameter("qr");
+        String widthParam = uri.getQueryParameter("w");
         String jobName = uri.getQueryParameter("job");
         String requestedTarget = uri.getQueryParameter("target");
 
@@ -528,6 +705,12 @@ public class MainActivity extends Activity {
         lastPendingPrintText = (plainText != null && !plainText.trim().isEmpty())
             ? plainText
             : buildFallbackReceiptSample();
+        lastPendingQrData = (qrParam != null && !qrParam.trim().isEmpty()) ? qrParam.trim() : null;
+        try {
+            lastPendingPaperWidthMm = (widthParam != null && Integer.parseInt(widthParam.trim()) >= 75) ? 80 : 58;
+        } catch (Throwable ignored) {
+            lastPendingPaperWidthMm = 80;
+        }
         lastPendingJobName = (jobName != null && !jobName.trim().isEmpty())
             ? jobName.trim()
             : "Kairos_Grill_Receipt";
@@ -537,7 +720,25 @@ public class MainActivity extends Activity {
             : getSavedPrinterTarget();
 
         if (!isHubVisible && !isSystemWebViewAvailable()) {
-            showNativePrinterHub("جاري طباعة الفاتورة من Chrome...", false, null);
+            showNativePrinterHub("جاري طباعة الفاتورة من المتصفح...", false, null);
+        }
+
+        if (isSunmiDevice() || sunmiPrinterService != null) {
+            printExecutor.execute(() -> {
+                String sunmiErr = tryPrintViaSunmiInnerPrinter(
+                    null,
+                    lastPendingPrintText,
+                    lastPendingQrData,
+                    lastPendingPaperWidthMm
+                );
+                if (sunmiErr == null) {
+                    savePrinterTarget(SUNMI_INNER_TARGET);
+                    onEscPosPrintSuccess("تمت الطباعة مباشرة عبر طابعة SUNMI المدمجة!", true);
+                } else {
+                    updateHubStatus(sunmiErr, true);
+                }
+            });
+            return true;
         }
 
         if (rawData != null && !rawData.trim().isEmpty()) {
@@ -917,7 +1118,12 @@ public class MainActivity extends Activity {
         printExecutor.execute(() -> {
             try {
                 if (SUNMI_INNER_TARGET.equalsIgnoreCase(preferredTarget)) {
-                    String sunmiErr = tryPrintViaSunmiInnerPrinter(payload);
+                    String sunmiErr = tryPrintViaSunmiInnerPrinter(
+                        payload,
+                        fallbackPlainText,
+                        lastPendingQrData,
+                        lastPendingPaperWidthMm
+                    );
                     if (sunmiErr == null) {
                         savePrinterTarget(SUNMI_INNER_TARGET);
                         onEscPosPrintSuccess("تمت الطباعة مباشرة عبر طابعة SUNMI المدمجة!", fromExternalBrowser);
@@ -961,9 +1167,14 @@ public class MainActivity extends Activity {
                     }
                 }
 
-                // Auto-detect SUNMI built-in thermal printer FIRST (zero external apps needed)
+                // Auto-detect SUNMI built-in thermal printer FIRST using native printText API
                 if (isSunmiDevice() || sunmiPrinterService != null) {
-                    String sunmiErr = tryPrintViaSunmiInnerPrinter(payload);
+                    String sunmiErr = tryPrintViaSunmiInnerPrinter(
+                        payload,
+                        fallbackPlainText,
+                        lastPendingQrData,
+                        lastPendingPaperWidthMm
+                    );
                     if (sunmiErr == null) {
                         savePrinterTarget(SUNMI_INNER_TARGET);
                         onEscPosPrintSuccess("تمت الطباعة مباشرة عبر طابعة SUNMI المدمجة!", fromExternalBrowser);
@@ -2559,6 +2770,20 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void printSunmiReceipt(final String receiptText, final String qrData, final int paperWidthMm) {
+            final int widthMm = paperWidthMm >= 75 ? 80 : 58;
+            printExecutor.execute(() -> {
+                String sunmiErr = tryPrintViaSunmiInnerPrinter(null, receiptText, qrData, widthMm);
+                if (sunmiErr == null) {
+                    savePrinterTarget(SUNMI_INNER_TARGET);
+                    onEscPosPrintSuccess("تمت الطباعة مباشرة عبر طابعة SUNMI المدمجة!", false);
+                } else {
+                    mainHandler.post(() -> Toast.makeText(MainActivity.this, sunmiErr, Toast.LENGTH_LONG).show());
+                }
+            });
+        }
+
+        @JavascriptInterface
         public void printEscPosBase64(final String base64EscPos, final String preferredTarget) {
             final String target = (preferredTarget != null && !preferredTarget.trim().isEmpty())
                 ? preferredTarget.trim()
@@ -2574,6 +2799,10 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void printText(String text) {
+            if (isSunmiDevice() || sunmiPrinterService != null) {
+                printSunmiReceipt(text, null, 80);
+                return;
+            }
             String html = wrapPlainTextAsReceiptHtml(text, 58);
             launchHtmlPrintJob(html, "Kairos_Receipt");
         }
