@@ -15,6 +15,10 @@
         android:name="android.hardware.usb.host"
         android:required="false" />
 
+    <queries>
+        <package android:name="woyou.aidlservice.jiuiv5" />
+    </queries>
+
     <application
         android:allowBackup="true"
         android:hardwareAccelerated="true"

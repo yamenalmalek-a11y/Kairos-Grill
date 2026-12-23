@@ -225,7 +225,35 @@ export function AdminDashboard({
   const [updatingComplaintId, setUpdatingComplaintId] = useState<string | null>(null);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [printOrder, setPrintOrder] = useState<OrderRecord | null>(null);
-  const [paperWidth, setPaperWidth] = useState<ReceiptPaperWidth>('58mm');
+  const [paperWidth, setPaperWidth] = useState<ReceiptPaperWidth>(() => {
+    try {
+      const saved = localStorage.getItem('kairos_pos_paper_width_v1');
+      if (saved === '58mm' || saved === '80mm') {
+        return saved;
+      }
+      if (typeof window !== 'undefined' && window.AndroidPrinter?.getPrinterCapabilitiesJson) {
+        const caps = JSON.parse(window.AndroidPrinter.getPrinterCapabilitiesJson()) as {
+          model?: string;
+          sunmiDevice?: boolean;
+        };
+        const modelStr = (caps.model || '').toLowerCase();
+        if (caps.sunmiDevice && modelStr.includes('plus')) {
+          return '80mm';
+        }
+      }
+    } catch {
+      // Ignore storage / bridge parse failures
+    }
+    return '58mm';
+  });
+  const handleChangePaperWidth = (nextWidth: ReceiptPaperWidth) => {
+    setPaperWidth(nextWidth);
+    try {
+      localStorage.setItem('kairos_pos_paper_width_v1', nextWidth);
+    } catch {
+      // Ignore storage failures
+    }
+  };
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -1274,7 +1302,7 @@ export function AdminDashboard({
           order={printOrder}
           lang={lang}
           paperWidth={paperWidth}
-          onChangePaperWidth={setPaperWidth}
+          onChangePaperWidth={handleChangePaperWidth}
           onClose={() => setPrintOrder(null)}
         />
       )}
@@ -2417,14 +2445,21 @@ export function AdminDashboard({
                   <button
                     key={w}
                     type="button"
-                    onClick={() => setPaperWidth(w)}
+                    onClick={() => handleChangePaperWidth(w)}
                     className={`h-11 px-4 rounded-[12px] text-[13px] font-bold border tabular-nums transition-colors ${
                       paperWidth === w
                         ? 'bg-[#FF8000] border-[#FF8000] text-white'
                         : 'bg-[#1C2024] border-[#262B31] text-[#F4F5F6]'
                     }`}
                   >
-                    {w} {w === '58mm' ? (lang === 'ar' ? '(جهاز الكاشير)' : '(Handheld)') : ''}
+                    {w}{' '}
+                    {w === '80mm'
+                      ? lang === 'ar'
+                        ? '(SUNMI V2s PLUS)'
+                        : '(SUNMI V2s PLUS)'
+                      : lang === 'ar'
+                        ? '(قياسي)'
+                        : '(Standard)'}
                   </button>
                 ))}
               </div>

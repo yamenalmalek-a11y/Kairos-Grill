@@ -90,8 +90,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import com.sunmi.peripheral.printer.InnerPrinterCallback;
+import com.sunmi.peripheral.printer.InnerPrinterException;
+import com.sunmi.peripheral.printer.InnerPrinterManager;
+import com.sunmi.peripheral.printer.InnerResultCallback;
+import com.sunmi.peripheral.printer.SunmiPrinterService;
+
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -106,6 +114,8 @@ public class MainActivity extends Activity {
     private static final String KEY_PRINTER_TARGET = "preferred_printer_target";
     private static final String KEY_LAST_CRASH = "last_crash_trace";
     private static final String ACTION_USB_PERMISSION = "com.kairosgrill.pos.USB_PERMISSION";
+    private static final String SUNMI_PRINTER_SERVICE_PACKAGE = "woyou.aidlservice.jiuiv5";
+    private static final String SUNMI_INNER_TARGET = "sunmi:inner";
     private static final int MAX_BASE64_PAYLOAD_CHARS = 96000;
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
 
@@ -150,6 +160,38 @@ public class MainActivity extends Activity {
     private volatile boolean pendingUsbProbeOnly = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService printExecutor = Executors.newSingleThreadExecutor();
+    private final Object sunmiLock = new Object();
+    private volatile SunmiPrinterService sunmiPrinterService;
+    private volatile boolean sunmiServiceBound = false;
+    private volatile CountDownLatch sunmiConnectLatch;
+    private volatile boolean sunmiReadyToastShown = false;
+
+    private final InnerPrinterCallback sunmiPrinterCallback = new InnerPrinterCallback() {
+        @Override
+        protected void onConnected(SunmiPrinterService service) {
+            synchronized (sunmiLock) {
+                sunmiPrinterService = service;
+                if (sunmiConnectLatch != null) {
+                    sunmiConnectLatch.countDown();
+                }
+            }
+            if (!sunmiReadyToastShown) {
+                sunmiReadyToastShown = true;
+                mainHandler.post(() -> Toast.makeText(
+                    MainActivity.this,
+                    "طابعة SUNMI المدمجة متصلة وجاهزة للطباعة المباشرة",
+                    Toast.LENGTH_SHORT
+                ).show());
+            }
+        }
+
+        @Override
+        protected void onDisconnected() {
+            synchronized (sunmiLock) {
+                sunmiPrinterService = null;
+            }
+        }
+    };
 
     private final BroadcastReceiver usbPermissionReceiver = new BroadcastReceiver() {
         @Override
@@ -194,12 +236,153 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         installCrashRecorder();
         registerUsbPermissionReceiver();
+        bindSunmiPrinterService();
 
         if (handleIncomingPrintIntent(getIntent())) {
             return;
         }
 
         launchMainExperience();
+    }
+
+    private boolean isPackageInstalled(String packageName) {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(packageName, 0);
+            return info != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean isSunmiDevice() {
+        String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER.toLowerCase(Locale.US) : "";
+        String brand = Build.BRAND != null ? Build.BRAND.toLowerCase(Locale.US) : "";
+        String model = Build.MODEL != null ? Build.MODEL.toLowerCase(Locale.US) : "";
+        return manufacturer.contains("sunmi")
+            || brand.contains("sunmi")
+            || model.contains("sunmi")
+            || isPackageInstalled(SUNMI_PRINTER_SERVICE_PACKAGE);
+    }
+
+    private void bindSunmiPrinterService() {
+        if (!isSunmiDevice()) {
+            return;
+        }
+        synchronized (sunmiLock) {
+            if (sunmiPrinterService != null) {
+                return;
+            }
+            if (sunmiConnectLatch == null || sunmiConnectLatch.getCount() == 0) {
+                sunmiConnectLatch = new CountDownLatch(1);
+            }
+        }
+        try {
+            boolean result = InnerPrinterManager.getInstance().bindService(
+                getApplicationContext(),
+                sunmiPrinterCallback
+            );
+            sunmiServiceBound = result;
+        } catch (InnerPrinterException e) {
+            Log.w("KairosSunmi", "InnerPrinterException while binding", e);
+        } catch (Throwable t) {
+            Log.w("KairosSunmi", "Unable to bind Sunmi printer service", t);
+        }
+    }
+
+    private SunmiPrinterService ensureSunmiConnected(long timeoutMs) {
+        SunmiPrinterService existing = sunmiPrinterService;
+        if (existing != null) {
+            return existing;
+        }
+        if (!isSunmiDevice()) {
+            return null;
+        }
+        bindSunmiPrinterService();
+        CountDownLatch latch;
+        synchronized (sunmiLock) {
+            if (sunmiPrinterService != null) {
+                return sunmiPrinterService;
+            }
+            latch = sunmiConnectLatch;
+        }
+        if (latch != null) {
+            try {
+                latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        return sunmiPrinterService;
+    }
+
+    private String tryPrintViaSunmiInnerPrinter(byte[] payload) {
+        SunmiPrinterService service = ensureSunmiConnected(3500);
+        if (service == null) {
+            return "تعذر الاتصال بخدمة طابعة SUNMI الداخلية.";
+        }
+        if (payload == null || payload.length == 0) {
+            return "بيانات الفاتورة فارغة.";
+        }
+
+        final CountDownLatch done = new CountDownLatch(1);
+        final AtomicBoolean succeeded = new AtomicBoolean(false);
+        final StringBuilder errorMsg = new StringBuilder();
+
+        try {
+            try {
+                service.printerInit(null);
+            } catch (Throwable ignored) {
+            }
+
+            service.sendRAWData(payload, new InnerResultCallback() {
+                @Override
+                public void onRunResult(boolean isSuccess) {
+                    if (isSuccess) {
+                        succeeded.set(true);
+                    } else if (errorMsg.length() == 0) {
+                        errorMsg.append("رفضت طابعة SUNMI أمر الطباعة (تحقق من الورق والغطاء).");
+                    }
+                    done.countDown();
+                }
+
+                @Override
+                public void onReturnString(String result) {
+                }
+
+                @Override
+                public void onRaiseException(int code, String msg) {
+                    errorMsg.setLength(0);
+                    errorMsg.append("خطأ SUNMI (").append(code).append("): ").append(msg != null ? msg : "");
+                    done.countDown();
+                }
+
+                @Override
+                public void onPrintResult(int code, String msg) {
+                    if (code == 0) {
+                        succeeded.set(true);
+                    } else {
+                        errorMsg.setLength(0);
+                        errorMsg.append("نتيجة الطباعة (").append(code).append("): ").append(msg != null ? msg : "");
+                    }
+                    done.countDown();
+                }
+            });
+
+            boolean finished = done.await(6000, TimeUnit.MILLISECONDS);
+            if (succeeded.get()) {
+                return null;
+            }
+            if (errorMsg.length() > 0) {
+                return errorMsg.toString();
+            }
+            if (!finished) {
+                // On some Sunmi ROMs sendRAWData prints without firing onRunResult promptly
+                return null;
+            }
+            return "لم يتم تأكيد الطباعة من طابعة SUNMI.";
+        } catch (Throwable t) {
+            return "خطأ أثناء الطباعة على SUNMI: " + t.getMessage();
+        }
     }
 
     private void registerUsbPermissionReceiver() {
@@ -566,6 +749,16 @@ public class MainActivity extends Activity {
         portsSub.setPadding(0, dp(4), 0, dp(8));
         portsCard.addView(portsSub);
 
+        if (isSunmiDevice() || sunmiPrinterService != null) {
+            Button sunmiBtn = makeStyledButton("طابعة SUNMI المدمجة (مباشر داخلي)", "#16A34A", "#FFFFFF");
+            sunmiBtn.setOnClickListener(v -> {
+                savePrinterTarget(SUNMI_INNER_TARGET);
+                hubTargetLabel.setText("منفذ الطباعة المحدد: طابعة SUNMI المدمجة");
+                runNativeTestEscPosPrint(SUNMI_INNER_TARGET);
+            });
+            portsCard.addView(sunmiBtn);
+        }
+
         Button autoBtn = makeStyledButton("تلقائي (Auto Scan)", "#1C2024", "#F4F5F6");
         autoBtn.setOnClickListener(v -> {
             savePrinterTarget("");
@@ -723,7 +916,16 @@ public class MainActivity extends Activity {
     ) {
         printExecutor.execute(() -> {
             try {
-                if (preferredTarget != null && preferredTarget.startsWith("usb:")) {
+                if (SUNMI_INNER_TARGET.equalsIgnoreCase(preferredTarget)) {
+                    String sunmiErr = tryPrintViaSunmiInnerPrinter(payload);
+                    if (sunmiErr == null) {
+                        savePrinterTarget(SUNMI_INNER_TARGET);
+                        onEscPosPrintSuccess("تمت الطباعة مباشرة عبر طابعة SUNMI المدمجة!", fromExternalBrowser);
+                        return;
+                    }
+                    updateHubStatus(sunmiErr, true);
+                    return;
+                } else if (preferredTarget != null && preferredTarget.startsWith("usb:")) {
                     UsbDevice targetUsb = findUsbDeviceByTargetKey(preferredTarget);
                     if (targetUsb != null) {
                         int usbStatus = tryPrintViaUsbDevice(targetUsb, payload, fromExternalBrowser);
@@ -745,7 +947,7 @@ public class MainActivity extends Activity {
                         onEscPosPrintSuccess("تمت الطباعة بنجاح عبر البلوتوث (" + addr + ")", fromExternalBrowser);
                         return;
                     }
-                    } else if (preferredTarget != null && !preferredTarget.trim().isEmpty()) {
+                } else if (preferredTarget != null && !preferredTarget.trim().isEmpty()) {
                     String safePort = resolveAllowlistedPort(preferredTarget);
                     if (safePort != null) {
                         String portErr = tryWritePortDetailed(safePort, payload);
@@ -757,6 +959,17 @@ public class MainActivity extends Activity {
                             return;
                         }
                     }
+                }
+
+                // Auto-detect SUNMI built-in thermal printer FIRST (zero external apps needed)
+                if (isSunmiDevice() || sunmiPrinterService != null) {
+                    String sunmiErr = tryPrintViaSunmiInnerPrinter(payload);
+                    if (sunmiErr == null) {
+                        savePrinterTarget(SUNMI_INNER_TARGET);
+                        onEscPosPrintSuccess("تمت الطباعة مباشرة عبر طابعة SUNMI المدمجة!", fromExternalBrowser);
+                        return;
+                    }
+                    Log.w("KairosSunmi", "Sunmi auto-print failed, falling back: " + sunmiErr);
                 }
 
                 StringBuilder portFailures = new StringBuilder();
@@ -2229,12 +2442,12 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean isConnected() {
-            return isPrintManagerReady();
+            return sunmiPrinterService != null || isPrintManagerReady();
         }
 
         @JavascriptInterface
         public String getPrinterType() {
-            return "msm8909_hybrid";
+            return (sunmiPrinterService != null || isSunmiDevice()) ? "sunmi_inner" : "msm8909_hybrid";
         }
 
         @JavascriptInterface
@@ -2244,6 +2457,8 @@ public class MainActivity extends Activity {
             try {
                 result.put("model", Build.MODEL);
                 result.put("sdk", Build.VERSION.SDK_INT);
+                result.put("sunmiDevice", isSunmiDevice());
+                result.put("sunmiReady", sunmiPrinterService != null);
                 result.put("printSpoolerReady", isPrintManagerReady());
 
                 JSONArray existingPorts = new JSONArray();
@@ -2330,6 +2545,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void reconnect() {
+            bindSunmiPrinterService();
             verifyPrintSpoolerAvailability();
         }
 
@@ -2399,6 +2615,17 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) {
             }
             usbReceiverRegistered = false;
+        }
+        if (sunmiServiceBound) {
+            try {
+                InnerPrinterManager.getInstance().unBindService(
+                    getApplicationContext(),
+                    sunmiPrinterCallback
+                );
+            } catch (Throwable ignored) {
+            }
+            sunmiServiceBound = false;
+            sunmiPrinterService = null;
         }
         destroyActivePrintWebView();
         printExecutor.shutdown();

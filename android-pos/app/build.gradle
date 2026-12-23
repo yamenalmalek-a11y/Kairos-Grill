@@ -10,8 +10,8 @@ android {
         applicationId "com.kairosgrill.pos"
         minSdk 21
         targetSdk 33
-        versionCode 8
-        versionName "1.0.8"
+        versionCode 9
+        versionName "1.0.9"
     }
 
     buildTypes {
@@ -28,4 +28,5 @@ android {
 }
 
 dependencies {
+    implementation 'com.sunmi:printerlibrary:1.0.24'
 }

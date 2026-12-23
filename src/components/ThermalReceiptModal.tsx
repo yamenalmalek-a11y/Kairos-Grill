@@ -201,6 +201,8 @@ declare global {
 interface AndroidPrinterCapabilities {
   model?: string;
   sdk?: number;
+  sunmiDevice?: boolean;
+  sunmiReady?: boolean;
   printSpoolerReady?: boolean;
   existingPorts?: string[];
   writablePorts?: string[];
@@ -245,6 +247,7 @@ export function ThermalReceiptModal({
   const receiptText = buildThermalReceiptText(order, paperWidth);
   const hasEscPosBridge =
     typeof window !== 'undefined' && typeof window.AndroidPrinter?.printEscPosBase64 === 'function';
+  const isSunmiCapable = Boolean(capabilities?.sunmiReady || capabilities?.sunmiDevice);
   const hasAndroidPrinter =
     typeof window !== 'undefined' &&
     Boolean(
@@ -276,15 +279,19 @@ export function ThermalReceiptModal({
     setShowTargetPicker((prev) => !prev);
   };
 
-  const handleDirectEscPosPrint = () => {
+  const handleDirectEscPosPrint = (overrideTarget?: string) => {
     setPrintHint(null);
     const printer = window.AndroidPrinter;
     if (!printer || typeof printer.printEscPosBase64 !== 'function') return;
+    const effectiveTarget = overrideTarget !== undefined ? overrideTarget : printerTarget;
     try {
-      printer.printEscPosBase64(escPosBase64, printerTarget);
+      printer.printEscPosBase64(escPosBase64, effectiveTarget);
       setPrintHint({
-        text:
-          lang === 'ar'
+        text: isSunmiCapable
+          ? lang === 'ar'
+            ? 'تم إرسال الفاتورة مباشرة إلى طابعة SUNMI المدمجة.'
+            : 'Direkt an den integrierten SUNMI-Drucker gesendet.'
+          : lang === 'ar'
             ? 'تم إرسال الفاتورة مباشرة للطابعة الحرارية (ESC/POS).'
             : 'Direkter ESC/POS-Druckauftrag gesendet.',
       });
@@ -292,8 +299,8 @@ export function ThermalReceiptModal({
       setPrintHint({
         text:
           lang === 'ar'
-            ? 'تعذر الإرسال المباشر للمنفذ، جرّب زر Print Spooler.'
-            : 'Direkter Port-Druck fehlgeschlagen, bitte Print Spooler nutzen.',
+            ? 'تعذر الإرسال المباشر للطابعة، جرّب زر Print Spooler.'
+            : 'Direkter Druck fehlgeschlagen, bitte Print Spooler nutzen.',
         isError: true,
       });
     }
@@ -303,6 +310,10 @@ export function ThermalReceiptModal({
     setPrintHint(null);
 
     const printer = window.AndroidPrinter;
+    if (isSunmiCapable && printer && typeof printer.printEscPosBase64 === 'function') {
+      handleDirectEscPosPrint(printerTarget || 'sunmi:inner');
+      return;
+    }
     if (printer && typeof printer.printHtml === 'function') {
       try {
         let qrSvg = '';
@@ -468,13 +479,17 @@ export function ThermalReceiptModal({
                 : `Kassenbon #${order.orderNumber}`}
             </h2>
             <p className="text-[11px] text-[#A3ACB3]">
-              {hasAndroidPrinter
+              {isSunmiCapable
                 ? lang === 'ar'
-                  ? 'جاهز للطباعة عبر نظام Print Spooler'
-                  : 'Bereit für Android Print Spooler'
-                : lang === 'ar'
-                  ? 'مقاس حراري جاهز للطباعة عبر Print Spooler (58mm)'
-                  : 'Thermodruck-Format für Print Spooler (58mm)'}
+                  ? `متصل بطابعة SUNMI المدمجة (${paperWidth}) — بدون تطبيقات خارجية`
+                  : `Integrierter SUNMI-Drucker bereit (${paperWidth})`
+                : hasAndroidPrinter
+                  ? lang === 'ar'
+                    ? `جاهز للطباعة المباشرة عبر Kairos POS (${paperWidth})`
+                    : `Bereit für Direktdruck über Kairos POS (${paperWidth})`
+                  : lang === 'ar'
+                    ? `مقاس حراري (${paperWidth}) — ثبّت Kairos POS للطباعة المدمجة بدون برامج خارجية`
+                    : `Thermodruck (${paperWidth}) — Kairos POS App für Direktdruck nutzen`}
             </p>
           </div>
           <button
@@ -547,25 +562,35 @@ export function ThermalReceiptModal({
             >
               <Printer className="w-4 h-4" />
               <span>
-                {hasAndroidPrinter
+                {isSunmiCapable
                   ? lang === 'ar'
-                    ? 'طباعة (Print Spooler)'
-                    : 'Drucken (Print Spooler)'
-                  : lang === 'ar'
-                    ? 'طباعة الآن (Print Spooler)'
-                    : 'Jetzt drucken (58mm)'}
+                    ? `طباعة فورية (SUNMI ${paperWidth})`
+                    : `Sofort drucken (SUNMI ${paperWidth})`
+                  : hasAndroidPrinter
+                    ? lang === 'ar'
+                      ? 'طباعة (Print Spooler)'
+                      : 'Drucken (Print Spooler)'
+                    : lang === 'ar'
+                      ? `طباعة الآن (${paperWidth})`
+                      : `Jetzt drucken (${paperWidth})`}
               </span>
             </button>
 
             {hasEscPosBridge ? (
               <button
                 type="button"
-                onClick={handleDirectEscPosPrint}
+                onClick={() => handleDirectEscPosPrint()}
                 className="h-11 px-4 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
               >
                 <Zap className="w-4 h-4" />
                 <span>
-                  {lang === 'ar' ? 'طباعة مباشرة (طابعة التابلت)' : 'Direktdruck (POS / BT)'}
+                  {isSunmiCapable
+                    ? lang === 'ar'
+                      ? 'طابعة SUNMI المدمجة'
+                      : 'SUNMI Direktdruck'
+                    : lang === 'ar'
+                      ? 'طباعة مباشرة (طابعة الجهاز)'
+                      : 'Direktdruck (POS / BT)'}
                 </span>
               </button>
             ) : (
@@ -576,7 +601,7 @@ export function ThermalReceiptModal({
               >
                 <Zap className="w-4 h-4" />
                 <span>
-                  {lang === 'ar' ? 'طباعة (Kairos POS)' : 'Drucken (Kairos POS)'}
+                  {lang === 'ar' ? 'طباعة مباشرة (Kairos POS)' : 'Direktdruck (Kairos POS)'}
                 </span>
               </a>
             )}
@@ -613,6 +638,19 @@ export function ThermalReceiptModal({
                     >
                       {lang === 'ar' ? 'تلقائي' : 'Auto'}
                     </button>
+                    {isSunmiCapable && (
+                      <button
+                        type="button"
+                        onClick={() => selectPrinterTarget('sunmi:inner')}
+                        className={`px-2 py-1 rounded-[7px] border font-bold ${
+                          printerTarget === 'sunmi:inner'
+                            ? 'bg-[#16A34A] border-[#16A34A] text-white'
+                            : 'bg-[#14171A] border-[#262B31] text-[#4ADE80]'
+                        }`}
+                      >
+                        SUNMI {lang === 'ar' ? '(مدمجة)' : '(Intern)'}
+                      </button>
+                    )}
                     {(capabilities.existingPorts || []).map((port) => (
                       <button
                         key={port}
@@ -700,13 +738,17 @@ export function ThermalReceiptModal({
           </div>
 
           <p className="text-[11px] text-[#A3ACB3] text-center leading-relaxed">
-            {hasAndroidPrinter
+            {isSunmiCapable
               ? lang === 'ar'
-                ? 'تم ربط التطبيق بخدمة Print Spooler — اضغط «طباعة (Print Spooler)» أو «طباعة مباشرة».'
-                : 'Mit Print Spooler verbunden — „Drucken (Print Spooler)“ oder Direktdruck nutzen.'
-              : lang === 'ar'
-                ? 'للطباعة من Chrome على التابلت اضغط «طباعة (Kairos POS)» أو «طباعة (Print Spooler)».'
-                : 'Für Kassenbon-Druck im Browser „Drucken (Kairos POS)“ oder „Print Spooler“ wählen.'}
+                ? 'تم ربط طابعة SUNMI المدمجة مباشرة — اضغط طباعة بدون أي تطبيقات خارجية.'
+                : 'Integrierter SUNMI-Drucker verbunden — Direktdruck ohne externe App.'
+              : hasAndroidPrinter
+                ? lang === 'ar'
+                  ? 'تم ربط التطبيق بطابعة الجهاز — اضغط «طباعة مباشرة».'
+                  : 'Mit dem Gerätedrucker verbunden — „Direktdruck“ nutzen.'
+                : lang === 'ar'
+                  ? 'للطباعة المدمجة بدون RawBT، افتح اللوحة من تطبيق Kairos Admin POS (نسخة 1.0.9+).'
+                  : 'Für Direktdruck ohne RawBT bitte die Kairos Admin POS App (v1.0.9+) öffnen.'}
           </p>
         </div>
       </div>
