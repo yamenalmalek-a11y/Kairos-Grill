@@ -578,40 +578,19 @@ export function ThermalReceiptModal({
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={handleDirectDevicePrint}
-              className="h-11 px-4 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
-            >
-              <Printer className="w-4 h-4" />
-              <span>
-                {isSunmiCapable
-                  ? lang === 'ar'
-                    ? `طباعة فورية (SUNMI ${paperWidth})`
-                    : `Sofort drucken (SUNMI ${paperWidth})`
-                  : hasAndroidPrinter
-                    ? lang === 'ar'
-                      ? 'طباعة (Print Spooler)'
-                      : 'Drucken (Print Spooler)'
-                    : lang === 'ar'
-                      ? `طباعة الآن (${paperWidth})`
-                      : `Jetzt drucken (${paperWidth})`}
-              </span>
-            </button>
-
+          <div className="grid grid-cols-1 gap-2">
             {hasEscPosBridge ? (
               <button
                 type="button"
-                onClick={() => handleDirectEscPosPrint()}
-                className="h-11 px-4 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
+                onClick={() => handleDirectEscPosPrint(printerTarget || (isSunmiCapable ? 'sunmi:inner' : ''))}
+                className="h-12 px-4 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] text-white font-display font-bold text-[14px] inline-flex items-center justify-center gap-2 transition-colors"
               >
                 <Zap className="w-4 h-4" />
                 <span>
                   {isSunmiCapable
                     ? lang === 'ar'
-                      ? 'طابعة SUNMI المدمجة'
-                      : 'SUNMI Direktdruck'
+                      ? `طباعة مباشرة (${paperWidth})`
+                      : `Direktdruck (${paperWidth})`
                     : lang === 'ar'
                       ? 'طباعة مباشرة (طابعة الجهاز)'
                       : 'Direktdruck (POS / BT)'}
@@ -621,7 +600,7 @@ export function ThermalReceiptModal({
               <a
                 href={kairosPrintUri}
                 onClick={handleKairosPosUriClick}
-                className="h-11 px-4 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] text-white font-display font-bold text-[13px] inline-flex items-center justify-center gap-2 transition-colors"
+                className="h-12 px-4 rounded-[12px] bg-[#16A34A] hover:bg-[#15803D] text-white font-display font-bold text-[14px] inline-flex items-center justify-center gap-2 transition-colors"
               >
                 <Zap className="w-4 h-4" />
                 <span>

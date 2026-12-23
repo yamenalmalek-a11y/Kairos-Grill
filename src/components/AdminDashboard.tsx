@@ -969,16 +969,6 @@ export function AdminDashboard({
               </span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              {!isInstalled && (
-                <button
-                  type="button"
-                  onClick={handleInstallOnDevice}
-                  className="h-9 px-2.5 rounded-[10px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
-                >
-                  <Download className="w-3.5 h-3.5 shrink-0" />
-                  <span>{lang === 'ar' ? 'تثبيت' : 'Install'}</span>
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => onChangeLang(lang === 'ar' ? 'de' : 'ar')}
@@ -1125,16 +1115,6 @@ export function AdminDashboard({
               </span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              {!isInstalled && (
-                <button
-                  type="button"
-                  onClick={handleInstallOnDevice}
-                  className="h-9 px-2.5 rounded-[10px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[11px] font-bold inline-flex items-center gap-1 transition-colors"
-                >
-                  <Download className="w-3.5 h-3.5 shrink-0" />
-                  <span>{lang === 'ar' ? 'تثبيت' : 'Install'}</span>
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => onChangeLang(lang === 'ar' ? 'de' : 'ar')}
@@ -1158,14 +1138,10 @@ export function AdminDashboard({
             <div className="text-center space-y-1.5">
               <div className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#4ADE80]">
                 <ShieldCheck className="w-4 h-4 shrink-0" />
-                <span className="truncate max-w-[240px]" dir="ltr">
-                  {authState.user?.email}
-                </span>
-                <span>·</span>
                 <span>
                   {isOwner
                     ? lang === 'ar'
-                      ? 'المالك'
+                      ? 'صلاحية المالك'
                       : 'Inhaber'
                     : lang === 'ar'
                       ? 'مشرف'
@@ -1475,34 +1451,6 @@ export function AdminDashboard({
         {/* Section 1: POS Admin Launcher Home */}
         {activeSection === 'launcher' && (
           <div className="space-y-4">
-            <div className="bg-[#14171A] border border-[#262B31] rounded-[16px] p-4 flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0">
-                <p className="text-[11px] font-bold text-[#FF8000]">
-                  {isOwner
-                    ? lang === 'ar'
-                      ? 'صلاحية المالك الرئيسية'
-                      : 'Inhaber-Zugriff'
-                    : lang === 'ar'
-                      ? 'حساب مشرف معتمد'
-                      : 'Moderators-Zugriff'}
-                </p>
-                <p className="font-display text-[15px] sm:text-[17px] font-extrabold text-[#F4F5F6] truncate" dir="ltr">
-                  {authState.user?.email}
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                {!isInstalled && (
-                  <button
-                    type="button"
-                    onClick={handleInstallOnDevice}
-                    className="h-10 px-3.5 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[12px] font-bold inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <Download className="w-4 h-4 shrink-0" />
-                    <span>{lang === 'ar' ? 'تثبيت اللانشر' : 'Launcher installieren'}</span>
-                  </button>
-                )}
-              </div>
-            </div>
 
             {/* Handheld POS Launcher Tile Grid */}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
@@ -2465,22 +2413,12 @@ export function AdminDashboard({
               </div>
             </div>
 
-            {/* Install Launcher & Storefront Switch */}
+            {/* Account & Storefront Switch */}
             <div className="bg-[#14171A] rounded-[16px] border border-[#262B31] p-4 space-y-3">
               <h2 className="font-display text-[15px] font-extrabold text-[#F4F5F6]">
-                {lang === 'ar' ? 'تثبيت اللانشر والحساب' : 'App-Launcher & Konto'}
+                {lang === 'ar' ? 'الحساب والواجهة' : 'Konto & Menü'}
               </h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {!isInstalled && (
-                  <button
-                    type="button"
-                    onClick={handleInstallOnDevice}
-                    className="h-11 px-4 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] text-white text-[13px] font-bold inline-flex items-center justify-center gap-2"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>{lang === 'ar' ? 'تثبيت لانشر Kairos Admin' : 'Admin-Launcher installieren'}</span>
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={onExitAdmin}
