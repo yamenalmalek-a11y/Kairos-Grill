@@ -1203,6 +1203,90 @@ function sanitizeMenuImageUrl(url: string): string {
   return SAFE_VIDEO_URL_REGEX.test(trimmed) ? trimmed : '';
 }
 
+async function compressMenuImageFile(file: File): Promise<{ blob: Blob; contentType: string; ext: string }> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return { blob: file, contentType: file.type || 'image/jpeg', ext: 'jpg' };
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('IMAGE_DECODE_FAILED'));
+      el.src = objectUrl;
+    });
+    const maxDim = 900;
+    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+    const targetW = Math.max(1, Math.round(img.width * scale));
+    const targetH = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return { blob: file, contentType: file.type || 'image/jpeg', ext: 'jpg' };
+    }
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+    const compressed = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.82)
+    );
+    if (!compressed) {
+      return { blob: file, contentType: file.type || 'image/jpeg', ext: 'jpg' };
+    }
+    return { blob: compressed, contentType: 'image/jpeg', ext: 'jpg' };
+  } catch {
+    return { blob: file, contentType: file.type || 'image/jpeg', ext: 'jpg' };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export async function uploadMenuItemImageFile(
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('INVALID_IMAGE_TYPE');
+  }
+  if (file.size > 15 * 1024 * 1024) {
+    throw new Error('IMAGE_TOO_LARGE');
+  }
+  const { blob, contentType, ext } = await compressMenuImageFile(file);
+  const baseName =
+    file.name
+      .replace(/\.[^/.]+$/, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 40) || 'dish';
+  const filePath = `menu_images/${Date.now()}_${baseName}.${ext}`;
+  const fileRef = storageRef(storage, filePath);
+
+  return new Promise<string>((resolve, reject) => {
+    const task = uploadBytesResumable(fileRef, blob, {
+      contentType,
+      cacheControl: 'public,max-age=31536000',
+    });
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (onProgress && snapshot.totalBytes > 0) {
+          onProgress(Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
+        }
+      },
+      (err) => {
+        reject(err);
+      },
+      () => {
+        void getDownloadURL(task.snapshot.ref)
+          .then((downloadUrl) => resolve(downloadUrl))
+          .catch(reject);
+      }
+    );
+  });
+}
+
 function clampGrossPrice(value: number): number {
   if (!Number.isFinite(value) || value < 0) return 0;
   return Math.min(5000, Math.round(value * 100) / 100);

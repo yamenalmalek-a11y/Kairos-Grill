@@ -1,13 +1,15 @@
-import { FormEvent, useMemo, useState } from 'react';
+import { ChangeEvent, FormEvent, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Edit3,
   EyeOff,
+  ImagePlus,
   Loader2,
   Plus,
   RotateCcw,
   Search,
   Trash2,
+  Upload,
   UtensilsCrossed,
   X,
 } from 'lucide-react';
@@ -25,6 +27,7 @@ import {
   deleteOrHideMenuItem,
   restoreBuiltInMenuItem,
   saveMenuItemOverride,
+  uploadMenuItemImageFile,
 } from '@/src/services/kairosFirebase';
 
 interface AdminMenuSectionProps {
@@ -49,6 +52,7 @@ interface EditorDraft {
   unitAr: string;
   unitDe: string;
   image: string;
+  previewFallback?: string;
   hasVariants?: boolean;
 }
 
@@ -75,6 +79,10 @@ export function AdminMenuSection({
 
   const [draft, setDraft] = useState<EditorDraft | null>(null);
   const [saving, setSaving] = useState(false);
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [imageUploadPct, setImageUploadPct] = useState(0);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
@@ -140,6 +148,8 @@ export function AdminMenuSection({
 
   const openCreateModal = () => {
     setFeedback(null);
+    setImageError(null);
+    setImageUploadPct(0);
     const defaultCat: MenuDishCategory =
       selectedCategory === 'all' ? 'grill' : selectedCategory;
     setDraft({
@@ -156,11 +166,14 @@ export function AdminMenuSection({
       unitAr: 'وجبة',
       unitDe: 'Portion',
       image: '',
+      previewFallback: '',
     });
   };
 
   const openEditModal = (dish: KairosDish) => {
     setFeedback(null);
+    setImageError(null);
+    setImageUploadPct(0);
     const ov = overrideMap.get(dish.id);
     setDraft({
       mode: 'edit',
@@ -177,8 +190,59 @@ export function AdminMenuSection({
       unitAr: dish.unitAr || '',
       unitDe: dish.unitDe || '',
       image: ov?.image || (dish.image.startsWith('/assets/') || dish.image.startsWith('http') ? dish.image : ''),
+      previewFallback: dish.image || '',
       hasVariants: Boolean(dish.variants && dish.variants.length > 0),
     });
+  };
+
+  const handleImageFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !draft) return;
+
+    setImageError(null);
+    if (!file.type.startsWith('image/')) {
+      setImageError(
+        lang === 'ar'
+          ? 'يرجى اختيار ملف صورة صالح (JPG / PNG / WebP).'
+          : 'Bitte eine gültige Bilddatei auswählen (JPG / PNG / WebP).'
+      );
+      return;
+    }
+
+    setUploadingImage(true);
+    setImageUploadPct(5);
+    try {
+      const downloadUrl = await uploadMenuItemImageFile(file, (pct) => {
+        setImageUploadPct(Math.max(5, pct));
+      });
+      setDraft((prev) => (prev ? { ...prev, image: downloadUrl } : prev));
+      setImageUploadPct(100);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'IMAGE_TOO_LARGE') {
+        setImageError(
+          lang === 'ar'
+            ? 'حجم الصورة كبير جداً (الحد الأقصى 15 ميجابايت).'
+            : 'Bild ist zu groß (max. 15 MB).'
+        );
+      } else if (msg.includes('unauthorized') || msg.includes('permission')) {
+        setImageError(
+          lang === 'ar'
+            ? 'تعذّر الرفع: تأكد من تفعيل صلاحيات Firebase Storage لمجلد menu_images.'
+            : 'Upload blockiert: Bitte Firebase Storage Regeln für menu_images prüfen.'
+        );
+      } else {
+        setImageError(
+          lang === 'ar'
+            ? 'تعذّر رفع الصورة حالياً. تحقق من الاتصال أو الصلاحيات وحاول مجدداً.'
+            : 'Bild-Upload fehlgeschlagen. Bitte Verbindung prüfen und erneut versuchen.'
+        );
+      }
+      setImageUploadPct(0);
+    } finally {
+      setUploadingImage(false);
+    }
   };
 
   const handleSave = async (e: FormEvent) => {
@@ -884,25 +948,117 @@ export function AdminMenuSection({
                 </label>
               </div>
 
-              {/* Optional Image URL */}
-              <label className="block">
-                <span className="mb-1 block text-xs font-medium text-[#A3ACB3]">
-                  {lang === 'ar'
-                    ? 'رابط الصورة (اختياري — https:// أو /assets/)'
-                    : 'Bild-URL (optional — https:// oder /assets/)'}
-                </span>
-                <input
-                  type="text"
-                  maxLength={1000}
-                  dir="ltr"
-                  value={draft.image}
-                  onChange={(e) =>
-                    setDraft((prev) => (prev ? { ...prev, image: e.target.value } : prev))
-                  }
-                  placeholder="https://..."
-                  className="w-full rounded-lg border border-[#2A333C] bg-[#13181D] px-3 py-2 text-xs text-[#F4F5F6] focus:border-[#FF8000] focus:outline-none"
-                />
-              </label>
+              {/* Dish Photo Upload & Preview */}
+              <div className="rounded-xl border border-[#2A333C] bg-[#13181D] p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#F4F5F6] flex items-center gap-1.5">
+                    <ImagePlus className="h-4 w-4 text-[#FF8000]" />
+                    {lang === 'ar' ? 'صورة الصنف' : 'Artikelbild'}
+                  </span>
+                  {draft.image && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraft((prev) => (prev ? { ...prev, image: '' } : prev));
+                        setImageUploadPct(0);
+                      }}
+                      className="text-[11px] font-bold text-red-300 hover:text-red-200"
+                    >
+                      {lang === 'ar' ? 'إزالة الصورة' : 'Entfernen'}
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <div className="h-20 w-20 shrink-0 overflow-hidden rounded-xl border border-[#2A333C] bg-[#1A2026] flex items-center justify-center">
+                    {draft.image || draft.previewFallback ? (
+                      <img
+                        src={draft.image || draft.previewFallback}
+                        alt={draft.nameDe || draft.nameAr || 'Preview'}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <ImagePlus className="h-6 w-6 text-[#6B7280]" />
+                    )}
+                  </div>
+
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <input
+                      ref={imageInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handleImageFileChange}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingImage}
+                      onClick={() => imageInputRef.current?.click()}
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-[#FF8000]/50 bg-[#FF8000]/15 px-3 py-2 text-xs font-bold text-[#FF8000] transition hover:bg-[#FF8000]/25 disabled:opacity-60"
+                    >
+                      {uploadingImage ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          <span>
+                            {lang === 'ar'
+                              ? `جاري ضغط ورفع الصورة... ${imageUploadPct}%`
+                              : `Bild wird hochgeladen... ${imageUploadPct}%`}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Upload className="h-4 w-4" />
+                          <span>
+                            {lang === 'ar'
+                              ? 'رفع صورة أو التقاط بالكاميرا'
+                              : 'Foto hochladen / Kamera'}
+                          </span>
+                        </>
+                      )}
+                    </button>
+
+                    {uploadingImage && (
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#2A333C]">
+                        <div
+                          className="h-full bg-[#FF8000] transition-all duration-150"
+                          style={{ width: `${imageUploadPct}%` }}
+                        />
+                      </div>
+                    )}
+
+                    <p className="text-[10.5px] text-[#6B7280]">
+                      {lang === 'ar'
+                        ? 'تُضغط الصورة تلقائياً لتبقى خفيفة وسريعة على موقع الزبائن.'
+                        : 'Bilder werden automatisch komprimiert für schnelles Laden.'}
+                    </p>
+                  </div>
+                </div>
+
+                {imageError && (
+                  <p className="rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-[11px] font-medium text-red-300">
+                    {imageError}
+                  </p>
+                )}
+
+                <label className="block pt-1">
+                  <span className="mb-1 block text-[10.5px] text-[#A3ACB3]">
+                    {lang === 'ar'
+                      ? 'أو لصق رابط صورة مباشر (اختياري — https://)'
+                      : 'Oder direkte Bild-URL einfügen (optional)'}
+                  </span>
+                  <input
+                    type="text"
+                    maxLength={1000}
+                    dir="ltr"
+                    value={draft.image}
+                    onChange={(e) =>
+                      setDraft((prev) => (prev ? { ...prev, image: e.target.value } : prev))
+                    }
+                    placeholder="https://..."
+                    className="w-full rounded-lg border border-[#2A333C] bg-[#1A2026] px-3 py-1.5 text-xs text-[#F4F5F6] focus:border-[#FF8000] focus:outline-none"
+                  />
+                </label>
+              </div>
 
               {/* Inline modal buttons */}
               <div className="flex items-center justify-end gap-2 border-t border-[#2A333C] pt-3">
@@ -915,7 +1071,7 @@ export function AdminMenuSection({
                 </button>
                 <button
                   type="submit"
-                  disabled={saving}
+                  disabled={saving || uploadingImage}
                   className="inline-flex items-center gap-2 rounded-xl bg-[#22C55E] px-5 py-2.5 text-sm font-bold text-[#0F1317] transition hover:bg-[#34d36e] disabled:opacity-60"
                 >
                   {saving && <Loader2 className="h-4 w-4 animate-spin" />}
