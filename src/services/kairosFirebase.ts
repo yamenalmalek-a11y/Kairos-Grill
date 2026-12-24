@@ -16,7 +16,13 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { getDownloadURL, ref as storageRef, uploadBytesResumable } from 'firebase/storage';
-import { CartEntry, CartTotals, getEntryUnitPrice } from '@/src/data/kairosData';
+import {
+  CartEntry,
+  CartTotals,
+  KairosDish,
+  MenuCategoryId,
+  getEntryUnitPrice,
+} from '@/src/data/kairosData';
 import { OperationType, auth, db, handleFirestoreError, storage } from '@/src/firebase';
 import {
   KitchenVaultPayload,
@@ -1130,3 +1136,285 @@ export async function deletePromoCampaign(campaignId: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, `promoCampaigns/${campaignId}`);
   }
 }
+
+// ======================================================
+// LIVE MENU ITEMS (CRUD OVERRIDES & CUSTOM DISHES)
+// ======================================================
+
+export type MenuDishCategory = Exclude<MenuCategoryId, 'all'>;
+
+export interface MenuItemOverrideRecord {
+  id: string;
+  shopId: string;
+  dishId: string;
+  deleted: boolean;
+  isCustom: boolean;
+  category: MenuDishCategory;
+  itemNumber: string;
+  nameDe: string;
+  nameAr: string;
+  descDe: string;
+  descAr: string;
+  price: number;
+  taxRate: 0.07 | 0.19;
+  unitDe: string;
+  unitAr: string;
+  image: string;
+  updatedByUid: string;
+  updatedByEmail: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface MenuItemInput {
+  dishId?: string;
+  isCustom: boolean;
+  category: MenuDishCategory;
+  itemNumber: string;
+  nameDe: string;
+  nameAr: string;
+  descDe: string;
+  descAr: string;
+  price: number;
+  taxRate: 0.07 | 0.19;
+  unitDe: string;
+  unitAr: string;
+  image: string;
+}
+
+const VALID_MENU_CATEGORIES: ReadonlySet<string> = new Set([
+  'mezze',
+  'saj',
+  'sandwiches',
+  'grill',
+  'pizza',
+  'burger',
+  'kids_snacks',
+  'pasta',
+  'schnitzel',
+  'torten',
+  'drinks',
+  'catering',
+]);
+
+function sanitizeMenuImageUrl(url: string): string {
+  const trimmed = url.trim().slice(0, 1000);
+  if (!trimmed) return '';
+  return SAFE_VIDEO_URL_REGEX.test(trimmed) ? trimmed : '';
+}
+
+function clampGrossPrice(value: number): number {
+  if (!Number.isFinite(value) || value < 0) return 0;
+  return Math.min(5000, Math.round(value * 100) / 100);
+}
+
+function normalizeMenuCategory(cat: string): MenuDishCategory {
+  return (VALID_MENU_CATEGORIES.has(cat) ? cat : 'grill') as MenuDishCategory;
+}
+
+export function subscribeMenuItems(
+  onChange: (overrides: MenuItemOverrideRecord[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const q = query(collection(db, 'menuItems'), where('shopId', '==', SHOP_ID), limit(500));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: MenuItemOverrideRecord[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<MenuItemOverrideRecord, 'id'>),
+      }));
+      onChange(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'menuItems');
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export function applyMenuOverrides(
+  baseMenu: KairosDish[],
+  overrides: MenuItemOverrideRecord[]
+): KairosDish[] {
+  if (!overrides.length) return baseMenu;
+  const map = new Map<string, MenuItemOverrideRecord>();
+  for (const ov of overrides) {
+    map.set(ov.dishId || ov.id, ov);
+  }
+
+  const result: KairosDish[] = [];
+  const seen = new Set<string>();
+
+  for (const dish of baseMenu) {
+    seen.add(dish.id);
+    const ov = map.get(dish.id);
+    if (!ov) {
+      result.push(dish);
+      continue;
+    }
+    if (ov.deleted) continue;
+
+    result.push({
+      ...dish,
+      category: normalizeMenuCategory(ov.category),
+      itemNumber: ov.itemNumber ? ov.itemNumber : dish.itemNumber,
+      nameDe: ov.nameDe || dish.nameDe,
+      nameAr: ov.nameAr || dish.nameAr,
+      descDe: ov.descDe ?? dish.descDe,
+      descAr: ov.descAr ?? dish.descAr,
+      price: clampGrossPrice(ov.price),
+      taxRate: ov.taxRate === 0.19 ? 0.19 : 0.07,
+      unitDe: ov.unitDe || dish.unitDe,
+      unitAr: ov.unitAr || dish.unitAr,
+      image: ov.image ? sanitizeMenuImageUrl(ov.image) || dish.image : dish.image,
+      priceIsGross: true,
+    });
+  }
+
+  const customItems = overrides
+    .filter((ov) => ov.isCustom && !ov.deleted && !seen.has(ov.dishId || ov.id))
+    .sort((a, b) => {
+      const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
+      const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
+      return ta - tb;
+    });
+
+  for (const ov of customItems) {
+    const id = ov.dishId || ov.id;
+    result.push({
+      id,
+      itemNumber: ov.itemNumber || undefined,
+      category: normalizeMenuCategory(ov.category),
+      nameDe: ov.nameDe,
+      nameAr: ov.nameAr,
+      descDe: ov.descDe || '',
+      descAr: ov.descAr || '',
+      price: clampGrossPrice(ov.price),
+      taxRate: ov.taxRate === 0.19 ? 0.19 : 0.07,
+      unitDe: ov.unitDe || 'Portion',
+      unitAr: ov.unitAr || 'وجبة',
+      image: sanitizeMenuImageUrl(ov.image) || '/kairos-logo.png',
+      cropPosition: 'center center',
+      priceIsGross: true,
+    });
+  }
+
+  return result;
+}
+
+export async function saveMenuItemOverride(
+  input: MenuItemInput,
+  actorUid: string,
+  actorEmail: string
+): Promise<string> {
+  const dishId = (input.dishId && input.dishId.trim()) || generateSecureId('custom');
+  const safePath = `menuItems/${dishId}`;
+  const cleanNameDe = (input.nameDe.trim() || input.nameAr.trim()).slice(0, 120);
+  const cleanNameAr = (input.nameAr.trim() || input.nameDe.trim()).slice(0, 120);
+  if (!cleanNameDe || !cleanNameAr) {
+    throw new Error('MENU_NAME_REQUIRED');
+  }
+  const cleanCategory = normalizeMenuCategory(input.category);
+  const cleanTaxRate: 0.07 | 0.19 = input.taxRate === 0.19 ? 0.19 : 0.07;
+  const cleanPrice = clampGrossPrice(input.price);
+  const cleanImage = sanitizeMenuImageUrl(input.image);
+
+  const payload = {
+    shopId: SHOP_ID,
+    dishId,
+    deleted: false,
+    isCustom: Boolean(input.isCustom),
+    category: cleanCategory,
+    itemNumber: input.itemNumber.trim().slice(0, 16),
+    nameDe: cleanNameDe,
+    nameAr: cleanNameAr,
+    descDe: input.descDe.trim().slice(0, 400),
+    descAr: input.descAr.trim().slice(0, 400),
+    price: cleanPrice,
+    taxRate: cleanTaxRate,
+    unitDe: input.unitDe.trim().slice(0, 40),
+    unitAr: input.unitAr.trim().slice(0, 40),
+    image: cleanImage,
+    updatedByUid: actorUid.slice(0, 128),
+    updatedByEmail: actorEmail.trim().toLowerCase().slice(0, 160),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const docRef = doc(db, 'menuItems', dishId);
+    const snap = await getDoc(docRef);
+    if (snap.exists()) {
+      const existingData = snap.data() as Partial<MenuItemOverrideRecord>;
+      await setDoc(docRef, {
+        ...payload,
+        createdAt: existingData.createdAt ?? serverTimestamp(),
+      });
+    } else {
+      await setDoc(docRef, {
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    }
+    return dishId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, safePath);
+  }
+}
+
+export async function deleteOrHideMenuItem(
+  dish: KairosDish,
+  isCustom: boolean,
+  actorUid: string,
+  actorEmail: string
+): Promise<void> {
+  const safePath = `menuItems/${dish.id}`;
+  try {
+    const docRef = doc(db, 'menuItems', dish.id);
+    if (isCustom) {
+      await deleteDoc(docRef);
+      return;
+    }
+    const snap = await getDoc(docRef);
+    const createdAt = snap.exists()
+      ? (snap.data() as Partial<MenuItemOverrideRecord>).createdAt ?? serverTimestamp()
+      : serverTimestamp();
+    await setDoc(docRef, {
+      shopId: SHOP_ID,
+      dishId: dish.id,
+      deleted: true,
+      isCustom: false,
+      category: normalizeMenuCategory(dish.category),
+      itemNumber: (dish.itemNumber || '').slice(0, 16),
+      nameDe: dish.nameDe.trim().slice(0, 120) || dish.id,
+      nameAr: dish.nameAr.trim().slice(0, 120) || dish.id,
+      descDe: (dish.descDe || '').trim().slice(0, 400),
+      descAr: (dish.descAr || '').trim().slice(0, 400),
+      price: clampGrossPrice(dish.price),
+      taxRate: dish.taxRate === 0.19 ? 0.19 : 0.07,
+      unitDe: (dish.unitDe || '').trim().slice(0, 40),
+      unitAr: (dish.unitAr || '').trim().slice(0, 40),
+      image: '',
+      updatedByUid: actorUid.slice(0, 128),
+      updatedByEmail: actorEmail.trim().toLowerCase().slice(0, 160),
+      createdAt,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, safePath);
+  }
+}
+
+export async function restoreBuiltInMenuItem(dishId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'menuItems', dishId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `menuItems/${dishId}`);
+  }
+}
+

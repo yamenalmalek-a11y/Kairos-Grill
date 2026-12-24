@@ -589,6 +589,144 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "MenuItem": {
+      "title": "MenuItem",
+      "description": "Staff-managed menu item override or custom dish with tax-inclusive gross price (inkl. MwSt.) synced live to the storefront.",
+      "type": "object",
+      "properties": {
+        "shopId": {
+          "type": "string",
+          "enum": ["kairos_rostock"],
+          "description": "Restaurant channel identifier."
+        },
+        "dishId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128,
+          "description": "Built-in dish ID being overridden/deleted or custom dish ID."
+        },
+        "deleted": {
+          "type": "boolean",
+          "description": "Whether this built-in or custom dish is hidden from the storefront."
+        },
+        "isCustom": {
+          "type": "boolean",
+          "description": "Whether this dish was added from the Admin dashboard."
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "mezze",
+            "saj",
+            "sandwiches",
+            "grill",
+            "pizza",
+            "burger",
+            "kids_snacks",
+            "pasta",
+            "schnitzel",
+            "torten",
+            "drinks",
+            "catering"
+          ],
+          "description": "Menu category identifier."
+        },
+        "itemNumber": {
+          "type": "string",
+          "maxLength": 16,
+          "description": "Optional menu item number."
+        },
+        "nameDe": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "German dish title."
+        },
+        "nameAr": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Arabic dish title."
+        },
+        "descDe": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "German description."
+        },
+        "descAr": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Arabic description."
+        },
+        "price": {
+          "type": "number",
+          "description": "Final tax-inclusive gross price (inkl. MwSt.) in EUR."
+        },
+        "taxRate": {
+          "type": "number",
+          "enum": [0.07, 0.19],
+          "description": "German VAT rate included in price (0.07 food, 0.19 drinks)."
+        },
+        "unitDe": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "German unit label."
+        },
+        "unitAr": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Arabic unit label."
+        },
+        "image": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional safe image URL."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "description": "Firebase UID of staff member who saved this change."
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Email of staff member who saved this change."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "shopId",
+        "dishId",
+        "deleted",
+        "isCustom",
+        "category",
+        "itemNumber",
+        "nameDe",
+        "nameAr",
+        "descDe",
+        "descAr",
+        "price",
+        "taxRate",
+        "unitDe",
+        "unitAr",
+        "image",
+        "updatedByUid",
+        "updatedByEmail",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -623,6 +761,10 @@
     "/promoCampaigns/{campaignId}": {
       "schema": { "$ref": "#/entities/PromoCampaign" },
       "description": "Announcements and promotional offers published by staff to the storefront."
+    },
+    "/menuItems/{dishId}": {
+      "schema": { "$ref": "#/entities/MenuItem" },
+      "description": "Menu item overrides and custom dishes managed by Owner and Supervisors."
     }
   }
 }

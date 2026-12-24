@@ -1,17 +1,53 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Play, Pause, Volume2, VolumeX, ArrowDown, ExternalLink } from 'lucide-react';
 import { KAIROS_ASSETS, KAIROS_INFO, MenuCategoryId } from '@/src/data/kairosData';
 
 interface VideoShowcaseProps {
   lang: 'ar' | 'de';
+  deferPlayback?: boolean;
   onJumpToCategory: (category: MenuCategoryId) => void;
 }
 
-export function VideoShowcase({ lang, onJumpToCategory }: VideoShowcaseProps) {
+export function VideoShowcase({ lang, deferPlayback = false, onJumpToCategory }: VideoShowcaseProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [isPlaying, setIsPlaying] = useState(true);
+  const [isVisible, setIsVisible] = useState(false);
+  const [hasEnteredOnce, setHasEnteredOnce] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(true);
   const [videoError, setVideoError] = useState(false);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setIsVisible(true);
+      setHasEnteredOnce(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        setIsVisible(entry.isIntersecting);
+        if (entry.isIntersecting) {
+          setHasEnteredOnce(true);
+        }
+      },
+      { rootMargin: '160px 0px', threshold: 0.15 }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (!deferPlayback && isVisible) {
+      video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  }, [deferPlayback, isVisible, hasEnteredOnce]);
 
   const togglePlay = () => {
     const video = videoRef.current;
@@ -70,17 +106,17 @@ export function VideoShowcase({ lang, onJumpToCategory }: VideoShowcaseProps) {
       <div className="bg-[#14171A] rounded-[16px] border border-[#262B31] shadow-[0_8px_28px_rgba(0,0,0,0.45)] p-5 sm:p-8 lg:p-10">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
           {/* Portrait 9:16 Video Frame */}
-          <div className="lg:col-span-5 flex justify-center">
+          <div ref={containerRef} className="lg:col-span-5 flex justify-center">
             <div className="relative w-full max-w-[320px] sm:max-w-[340px] aspect-[9/16] rounded-[14px] overflow-hidden bg-[#0B0D0F] shadow-[0_14px_36px_rgba(0,0,0,0.5)] border border-[#262B31]">
               {!videoError ? (
                 <video
                   ref={videoRef}
-                  src={KAIROS_ASSETS.promoVideo}
-                  autoPlay
+                  src={!deferPlayback && hasEnteredOnce ? KAIROS_ASSETS.promoVideo : undefined}
+                  poster={KAIROS_ASSETS.promoVideoPoster}
                   muted={isMuted}
                   loop
                   playsInline
-                  preload="metadata"
+                  preload="none"
                   onPlay={() => setIsPlaying(true)}
                   onPause={() => setIsPlaying(false)}
                   onError={() => setVideoError(true)}

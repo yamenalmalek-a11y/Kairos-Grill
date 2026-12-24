@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Pause, Play, Utensils, Volume2, VolumeX, X } from 'lucide-react';
+import { Loader2, Pause, Play, Utensils, Volume2, VolumeX, X } from 'lucide-react';
 import { KAIROS_ASSETS } from '@/src/data/kairosData';
 import { PromoCampaignRecord, isSafePromoVideoUrl } from '@/src/services/kairosFirebase';
 
@@ -17,12 +17,16 @@ export function IntroVideoModal({ isOpen, onClose, lang, campaign }: IntroVideoM
 
   const [isMuted, setIsMuted] = useState(true);
   const [isPlaying, setIsPlaying] = useState(true);
+  const [isBuffering, setIsBuffering] = useState(true);
   const [progress, setProgress] = useState(0);
 
-  const activeVideoSrc =
+  const isCustomCampaignVideo = Boolean(
     campaign?.videoUrl && isSafePromoVideoUrl(campaign.videoUrl)
-      ? campaign.videoUrl
-      : KAIROS_ASSETS.introVideo;
+  );
+  const activeVideoSrc = isCustomCampaignVideo
+    ? campaign!.videoUrl
+    : KAIROS_ASSETS.introVideo;
+  const activePoster = isCustomCampaignVideo ? undefined : KAIROS_ASSETS.introVideoPoster;
 
   const activeTitle = campaign
     ? lang === 'ar'
@@ -53,13 +57,14 @@ export function IntroVideoModal({ isOpen, onClose, lang, campaign }: IntroVideoM
 
     const video = videoRef.current;
     if (video) {
-      video.currentTime = 0;
       video.muted = true;
       setIsMuted(true);
+      setIsBuffering(true);
       const playPromise = video.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
           setIsPlaying(false);
+          setIsBuffering(false);
         });
       }
     }
@@ -67,6 +72,13 @@ export function IntroVideoModal({ isOpen, onClose, lang, campaign }: IntroVideoM
     return () => {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', handleKeyDown);
+      if (video) {
+        try {
+          video.pause();
+        } catch {
+          // Ignore unmount pause errors
+        }
+      }
     };
   }, [isOpen, activeVideoSrc]);
 
@@ -118,18 +130,40 @@ export function IntroVideoModal({ isOpen, onClose, lang, campaign }: IntroVideoM
           key={activeVideoSrc}
           ref={videoRef}
           src={activeVideoSrc}
+          poster={activePoster}
           autoPlay
           muted={isMuted}
           playsInline
-          preload="auto"
+          preload="metadata"
+          onLoadStart={() => setIsBuffering(true)}
+          onWaiting={() => setIsBuffering(true)}
+          onCanPlay={() => setIsBuffering(false)}
+          onPlaying={() => {
+            setIsPlaying(true);
+            setIsBuffering(false);
+          }}
           onPlay={() => setIsPlaying(true)}
-          onPause={() => setIsPlaying(false)}
+          onPause={() => {
+            setIsPlaying(false);
+            setIsBuffering(false);
+          }}
           onTimeUpdate={handleTimeUpdate}
           onEnded={onClose}
-          onError={onClose}
+          onError={() => {
+            setIsBuffering(false);
+            onClose();
+          }}
           onClick={togglePlay}
           className="absolute inset-0 w-full h-full object-cover cursor-pointer"
         />
+
+        {isBuffering && (
+          <div className="pointer-events-none absolute inset-0 z-[5] flex items-center justify-center bg-black/25">
+            <div className="flex h-12 w-12 items-center justify-center rounded-full bg-black/65 text-[#FF8000] backdrop-blur-xs">
+              <Loader2 className="h-6 w-6 animate-spin" />
+            </div>
+          </div>
+        )}
 
         {/* Top Progress Bar & Header Scrim */}
         <div className="relative z-10 bg-gradient-to-b from-black/85 via-black/40 to-transparent">

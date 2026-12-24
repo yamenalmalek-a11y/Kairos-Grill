@@ -31,11 +31,12 @@ import {
   Truck,
   UserPlus,
   Users,
+  UtensilsCrossed,
   X,
   XCircle,
 } from 'lucide-react';
 import { wakeFirestoreConnection } from '@/src/firebase';
-import { KAIROS_ASSETS, formatEuro } from '@/src/data/kairosData';
+import { DEFAULT_GROSS_MENU, KAIROS_ASSETS, formatEuro } from '@/src/data/kairosData';
 import { usePWAInstall } from '@/src/hooks/usePWAInstall';
 import {
   StaffRole,
@@ -54,9 +55,11 @@ import {
   ComplaintRecord,
   ComplaintStatus,
   CustomerContactRecord,
+  MenuItemOverrideRecord,
   OrderRecord,
   OrderStatus,
   PromoCampaignRecord,
+  applyMenuOverrides,
   deleteOrderRecord,
   fetchKitchenVault,
   initializeKitchenVault,
@@ -65,6 +68,7 @@ import {
   subscribeAdminCustomerContacts,
   subscribeAdminOrders,
   subscribeAdminPromoCampaigns,
+  subscribeMenuItems,
   updateComplaintStatus,
   updateOrderStatus,
   verifyAndUnlockKitchenVault,
@@ -84,6 +88,7 @@ import {
   ThermalReceiptSlip,
 } from '@/src/components/ThermalReceiptModal';
 import { AdminPromotionsSection } from '@/src/components/AdminPromotionsSection';
+import { AdminMenuSection } from '@/src/components/AdminMenuSection';
 
 interface AdminDashboardProps {
   lang: 'ar' | 'de';
@@ -94,6 +99,7 @@ interface AdminDashboardProps {
 type LauncherSection =
   | 'launcher'
   | 'orders'
+  | 'menu'
   | 'complaints'
   | 'promotions'
   | 'supervisors'
@@ -220,6 +226,7 @@ export function AdminDashboard({
   const [complaints, setComplaints] = useState<ComplaintRecord[]>([]);
   const [customerContacts, setCustomerContacts] = useState<CustomerContactRecord[]>([]);
   const [promoCampaigns, setPromoCampaigns] = useState<PromoCampaignRecord[]>([]);
+  const [menuOverrides, setMenuOverrides] = useState<MenuItemOverrideRecord[]>([]);
   const [supervisors, setSupervisors] = useState<SupervisorRecord[]>([]);
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
   const [updatingComplaintId, setUpdatingComplaintId] = useState<string | null>(null);
@@ -260,6 +267,7 @@ export function AdminDashboard({
   const [confirmDeleteOrderId, setConfirmDeleteOrderId] = useState<string | null>(null);
   const [syncEpoch, setSyncEpoch] = useState(0);
   const [isSyncRefreshing, setIsSyncRefreshing] = useState(false);
+  const [isAutoReconnecting, setIsAutoReconnecting] = useState(false);
   const [audioLocked, setAudioLocked] = useState(false);
 
   // Supervisor management state (Owner only)
@@ -289,6 +297,12 @@ export function AdminDashboard({
   };
 
   const triggerManualSync = () => {
+    if (autoRetryTimerRef.current !== null) {
+      window.clearTimeout(autoRetryTimerRef.current);
+      autoRetryTimerRef.current = null;
+    }
+    autoRetryAttemptRef.current = 0;
+    setIsAutoReconnecting(false);
     setSyncError(null);
     wakeFirestoreConnection();
     setIsSyncRefreshing(true);
@@ -303,6 +317,9 @@ export function AdminDashboard({
   const soundEnabledRef = useRef(soundEnabled);
   const langRef = useRef(lang);
   const hiddenSinceRef = useRef<number | null>(null);
+  const autoRetryTimerRef = useRef<number | null>(null);
+  const autoRetryAttemptRef = useRef(0);
+  const hasSyncErrorRef = useRef(false);
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
@@ -438,7 +455,10 @@ export function AdminDashboard({
     };
 
     const handleOnlineReconnect = () => {
+      autoRetryAttemptRef.current = 0;
       setSyncError(null);
+      hasSyncErrorRef.current = false;
+      setIsAutoReconnecting(false);
       wakeFirestoreConnection();
       setSyncEpoch((prev) => prev + 1);
     };
@@ -452,23 +472,44 @@ export function AdminDashboard({
         wakeFirestoreConnection();
         const hiddenDuration = hiddenSinceRef.current ? Date.now() - hiddenSinceRef.current : 0;
         hiddenSinceRef.current = null;
-        if (hiddenDuration >= 8000) {
+        if (hiddenDuration >= 3000 || hasSyncErrorRef.current) {
           setSyncEpoch((prev) => prev + 1);
         }
       }
     };
 
+    const handleWindowFocus = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      wakeFirestoreConnection();
+      if (hasSyncErrorRef.current) {
+        setSyncEpoch((prev) => prev + 1);
+      }
+    };
+
+    // Lightweight 30s keep-alive (no extra Firestore reads; keeps long-polling alive on POS/mobile)
+    const keepAliveInterval = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      wakeFirestoreConnection();
+      if (hasSyncErrorRef.current && autoRetryTimerRef.current === null) {
+        setSyncEpoch((prev) => prev + 1);
+      }
+    }, 30000);
+
     window.addEventListener('pointerdown', handleFirstInteraction, { passive: true });
     window.addEventListener('touchstart', handleFirstInteraction, { passive: true });
     window.addEventListener('keydown', handleFirstInteraction, { passive: true });
     window.addEventListener('online', handleOnlineReconnect);
+    window.addEventListener('focus', handleWindowFocus);
     document.addEventListener('visibilitychange', handleVisibilityReconnect);
 
     return () => {
+      window.clearInterval(keepAliveInterval);
       window.removeEventListener('pointerdown', handleFirstInteraction);
       window.removeEventListener('touchstart', handleFirstInteraction);
       window.removeEventListener('keydown', handleFirstInteraction);
       window.removeEventListener('online', handleOnlineReconnect);
+      window.removeEventListener('focus', handleWindowFocus);
       document.removeEventListener('visibilitychange', handleVisibilityReconnect);
     };
   }, [isStaffAuthorized, credentials]);
@@ -482,6 +523,13 @@ export function AdminDashboard({
     const unsubOrders = subscribeAdminOrders(
       credentials.privateKey,
       (incomingOrders) => {
+        if (autoRetryTimerRef.current !== null) {
+          window.clearTimeout(autoRetryTimerRef.current);
+          autoRetryTimerRef.current = null;
+        }
+        autoRetryAttemptRef.current = 0;
+        hasSyncErrorRef.current = false;
+        setIsAutoReconnecting(false);
         setSyncError(null);
         const currentLang = langRef.current;
         const isSoundOn = soundEnabledRef.current;
@@ -528,7 +576,22 @@ export function AdminDashboard({
         setOrders(incomingOrders);
       },
       (err) => {
+        hasSyncErrorRef.current = true;
         setSyncError(err.message);
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          setIsAutoReconnecting(false);
+          return;
+        }
+        if (autoRetryTimerRef.current === null) {
+          const delayMs = Math.min(20000, 3000 * Math.pow(2, autoRetryAttemptRef.current));
+          autoRetryAttemptRef.current = Math.min(autoRetryAttemptRef.current + 1, 4);
+          setIsAutoReconnecting(true);
+          autoRetryTimerRef.current = window.setTimeout(() => {
+            autoRetryTimerRef.current = null;
+            wakeFirestoreConnection();
+            setSyncEpoch((prev) => prev + 1);
+          }, delayMs);
+        }
       }
     );
 
@@ -557,6 +620,13 @@ export function AdminDashboard({
       () => {}
     );
 
+    const unsubMenu = subscribeMenuItems(
+      (incomingMenu) => {
+        setMenuOverrides(incomingMenu);
+      },
+      () => {}
+    );
+
     let unsubSupervisors = () => {};
     if (isOwner) {
       unsubSupervisors = subscribeSupervisors(
@@ -566,10 +636,15 @@ export function AdminDashboard({
     }
 
     return () => {
+      if (autoRetryTimerRef.current !== null) {
+        window.clearTimeout(autoRetryTimerRef.current);
+        autoRetryTimerRef.current = null;
+      }
       unsubOrders();
       unsubComplaints();
       unsubContacts();
       unsubPromos();
+      unsubMenu();
       unsubSupervisors();
     };
   }, [isStaffAuthorized, isOwner, credentials, syncEpoch]);
@@ -1324,7 +1399,9 @@ export function AdminDashboard({
               className="h-10 min-w-[40px] px-2.5 rounded-[10px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[11px] font-bold text-[#F4F5F6] inline-flex items-center justify-center gap-1.5 transition-colors"
             >
               <RefreshCw
-                className={`w-4 h-4 text-[#FF8000] ${isSyncRefreshing ? 'animate-spin' : ''}`}
+                className={`w-4 h-4 text-[#FF8000] ${
+                  isSyncRefreshing || isAutoReconnecting ? 'animate-spin' : ''
+                }`}
               />
               <span className="hidden sm:inline">{lang === 'ar' ? 'تحديث' : 'Sync'}</span>
             </button>
@@ -1421,16 +1498,20 @@ export function AdminDashboard({
         {syncError && (
           <div className="p-3.5 rounded-[12px] bg-red-500/15 border border-red-500/35 text-red-400 text-[12.5px] font-semibold flex items-center justify-between gap-3">
             <span>
-              {lang === 'ar'
-                ? 'تعذر الاتصال بقائمة الطلبات حالياً. اضغط تحديث أو تحقق من الإنترنت.'
-                : 'Verbindung zur Bestellliste fehlgeschlagen. Bitte Sync drücken oder Internet prüfen.'}
+              {isAutoReconnecting
+                ? lang === 'ar'
+                  ? 'انقطع الاتصال مؤقتاً — جاري التزامن وإعادة الاتصال تلقائياً...'
+                  : 'Verbindung unterbrochen — automatische Synchronisierung läuft...'
+                : lang === 'ar'
+                  ? 'تعذر الاتصال بقائمة الطلبات حالياً. اضغط تحديث أو تحقق من الإنترنت.'
+                  : 'Verbindung zur Bestellliste fehlgeschlagen. Bitte Sync drücken oder Internet prüfen.'}
             </span>
             <button
               type="button"
               onClick={triggerManualSync}
               className="px-3 py-1.5 rounded-[8px] bg-red-500/20 hover:bg-red-500/30 text-white text-[11.5px] font-bold shrink-0 transition-colors"
             >
-              {lang === 'ar' ? 'إعادة المحاولة' : 'Erneut'}
+              {lang === 'ar' ? 'تحديث الآن' : 'Jetzt sync'}
             </button>
           </div>
         )}
@@ -1484,6 +1565,30 @@ export function AdminDashboard({
                       : lang === 'ar'
                         ? 'لا توجد طلبات معلقة'
                         : 'Alles angenommen'}
+                  </p>
+                </div>
+              </button>
+
+              {/* Tile 1b: Editable Menu & Gross Prices (Owner & Supervisors) */}
+              <button
+                type="button"
+                onClick={() => setActiveSection('menu')}
+                className="min-h-[124px] p-4 rounded-[16px] bg-[#14171A] hover:bg-[#1C2024] border border-[#262B31] text-start flex flex-col justify-between transition-colors"
+              >
+                <div className="flex items-center justify-between w-full">
+                  <div className="w-10 h-10 rounded-[12px] bg-[#22C55E]/15 border border-[#22C55E]/35 text-[#4ADE80] flex items-center justify-center shrink-0">
+                    <UtensilsCrossed className="w-5 h-5" />
+                  </div>
+                  <span className="font-display text-[22px] font-extrabold text-[#F4F5F6] tabular-nums">
+                    {applyMenuOverrides(DEFAULT_GROSS_MENU, menuOverrides).length}
+                  </span>
+                </div>
+                <div>
+                  <p className="font-display text-[14px] font-extrabold text-[#F4F5F6]">
+                    {lang === 'ar' ? 'المنيو والأسعار' : 'Speisekarte'}
+                  </p>
+                  <p className="text-[11px] text-[#A3ACB3] mt-0.5">
+                    {lang === 'ar' ? 'تعديل، إضافة وحذف الأصناف' : 'Artikel & Bruttopreise'}
                   </p>
                 </div>
               </button>
@@ -1853,9 +1958,20 @@ export function AdminDashboard({
                           )}
 
                           <div className="pt-2 border-t border-[#262B31] flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#A3ACB3] tabular-nums">
-                            <span>{lang === 'ar' ? 'صافي:' : 'Netto:'} {formatEuro(order.subtotal)}</span>
-                            {order.foodTax > 0 && <span>7%: +{formatEuro(order.foodTax)}</span>}
-                            {order.drinksTax > 0 && <span>19%: +{formatEuro(order.drinksTax)}</span>}
+                            <span>
+                              {lang === 'ar' ? 'المجموع الفرعي (شامل الضريبة):' : 'inkl. MwSt.:'}{' '}
+                              {formatEuro(Math.max(0, +(order.total - order.deliveryFee).toFixed(2)))}
+                            </span>
+                            {order.foodTax > 0 && (
+                              <span>
+                                {lang === 'ar' ? 'منها 7%:' : 'inkl. 7%:'} {formatEuro(order.foodTax)}
+                              </span>
+                            )}
+                            {order.drinksTax > 0 && (
+                              <span>
+                                {lang === 'ar' ? 'منها 19%:' : 'inkl. 19%:'} {formatEuro(order.drinksTax)}
+                              </span>
+                            )}
                             <span>{lang === 'ar' ? 'توصيل:' : 'Lieferung:'} {formatEuro(order.deliveryFee)}</span>
                           </div>
                         </div>
@@ -2126,6 +2242,16 @@ export function AdminDashboard({
             orders={orders}
             contacts={customerContacts}
             campaigns={promoCampaigns}
+          />
+        )}
+
+        {/* Section 3c: Editable Menu & Gross Prices (Owner & Supervisors) */}
+        {activeSection === 'menu' && (
+          <AdminMenuSection
+            lang={lang}
+            overrides={menuOverrides}
+            actorUid={authState.user?.uid || ''}
+            actorEmail={authState.user?.email || ''}
           />
         )}
 
@@ -2523,24 +2649,24 @@ export function AdminDashboard({
       >
         <div
           className={`max-w-[1280px] mx-auto h-full grid ${
-            isOwner ? 'grid-cols-6' : 'grid-cols-5'
+            isOwner ? 'grid-cols-7' : 'grid-cols-6'
           } items-center`}
         >
           <button
             type="button"
             onClick={() => setActiveSection('launcher')}
-            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+            className={`h-full flex flex-col items-center justify-center gap-0.5 px-0.5 text-[9px] font-bold transition-colors ${
               activeSection === 'launcher' ? 'text-[#FF8000]' : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
             }`}
           >
             <LayoutGrid className="w-5 h-5" />
-            <span>{lang === 'ar' ? 'اللانشر' : 'Launcher'}</span>
+            <span className="truncate max-w-full">{lang === 'ar' ? 'اللانشر' : 'Start'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveSection('orders')}
-            className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+            className={`relative h-full flex flex-col items-center justify-center gap-0.5 px-0.5 text-[9px] font-bold transition-colors ${
               activeSection === 'orders' ? 'text-[#FF8000]' : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
             }`}
           >
@@ -2552,13 +2678,24 @@ export function AdminDashboard({
                 </span>
               )}
             </div>
-            <span>{lang === 'ar' ? 'الطلبات' : 'Bestellungen'}</span>
+            <span className="truncate max-w-full">{lang === 'ar' ? 'الطلبات' : 'Orders'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSection('menu')}
+            className={`h-full flex flex-col items-center justify-center gap-0.5 px-0.5 text-[9px] font-bold transition-colors ${
+              activeSection === 'menu' ? 'text-[#FF8000]' : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
+            }`}
+          >
+            <UtensilsCrossed className="w-5 h-5" />
+            <span className="truncate max-w-full">{lang === 'ar' ? 'المنيو' : 'Menü'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveSection('complaints')}
-            className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+            className={`relative h-full flex flex-col items-center justify-center gap-0.5 px-0.5 text-[9px] font-bold transition-colors ${
               activeSection === 'complaints' ? 'text-[#FF8000]' : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
             }`}
           >
@@ -2570,44 +2707,44 @@ export function AdminDashboard({
                 </span>
               )}
             </div>
-            <span>{lang === 'ar' ? 'الشكاوي' : 'Meldungen'}</span>
+            <span className="truncate max-w-full">{lang === 'ar' ? 'الشكاوي' : 'Meld.'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveSection('promotions')}
-            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+            className={`h-full flex flex-col items-center justify-center gap-0.5 px-0.5 text-[9px] font-bold transition-colors ${
               activeSection === 'promotions' ? 'text-[#FF8000]' : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
             }`}
           >
             <Megaphone className="w-5 h-5" />
-            <span>{lang === 'ar' ? 'إعلان/عرض' : 'Werbung'}</span>
+            <span className="truncate max-w-full">{lang === 'ar' ? 'العروض' : 'Werbung'}</span>
           </button>
 
           {isOwner && (
             <button
               type="button"
               onClick={() => setActiveSection('supervisors')}
-              className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+              className={`h-full flex flex-col items-center justify-center gap-0.5 px-0.5 text-[9px] font-bold transition-colors ${
                 activeSection === 'supervisors'
                   ? 'text-[#FF8000]'
                   : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
               }`}
             >
               <Users className="w-5 h-5" />
-              <span>{lang === 'ar' ? 'المشرفون' : 'Team'}</span>
+              <span className="truncate max-w-full">{lang === 'ar' ? 'المشرفون' : 'Team'}</span>
             </button>
           )}
 
           <button
             type="button"
             onClick={() => setActiveSection('settings')}
-            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+            className={`h-full flex flex-col items-center justify-center gap-0.5 px-0.5 text-[9px] font-bold transition-colors ${
               activeSection === 'settings' ? 'text-[#FF8000]' : 'text-[#A3ACB3] hover:text-[#F4F5F6]'
             }`}
           >
             <Settings className="w-5 h-5" />
-            <span>{lang === 'ar' ? 'الجهاز' : 'Gerät'}</span>
+            <span className="truncate max-w-full">{lang === 'ar' ? 'الجهاز' : 'Gerät'}</span>
           </button>
         </div>
       </nav>

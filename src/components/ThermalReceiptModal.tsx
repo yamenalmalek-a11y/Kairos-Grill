@@ -121,31 +121,37 @@ export function ThermalReceiptSlip({ order, paperWidth }: ThermalReceiptProps) {
         </div>
       )}
 
-      {/* Subtotal, Tax & Total */}
+      {/* Gross Subtotal, Total & Included VAT Breakdown */}
       <div className="py-2 border-b-2 border-black text-[11px] space-y-0.5 tabular-nums">
         <div className="flex justify-between">
-          <span>Netto:</span>
-          <span>{formatEuro(order.subtotal)}</span>
+          <span>Zwischensumme (inkl.):</span>
+          <span>{formatEuro(Math.max(0, +(order.total - order.deliveryFee).toFixed(2)))}</span>
         </div>
-        {order.foodTax > 0 && (
-          <div className="flex justify-between">
-            <span>MwSt 7%:</span>
-            <span>+{formatEuro(order.foodTax)}</span>
-          </div>
-        )}
-        {order.drinksTax > 0 && (
-          <div className="flex justify-between">
-            <span>MwSt 19%:</span>
-            <span>+{formatEuro(order.drinksTax)}</span>
-          </div>
-        )}
         <div className="flex justify-between">
           <span>Lieferung:</span>
           <span>{formatEuro(order.deliveryFee)}</span>
         </div>
         <div className="flex justify-between items-baseline pt-1.5 mt-1 border-t border-black text-[15px] font-black">
-          <span>GESAMT</span>
+          <span>GESAMT (inkl. MwSt.)</span>
           <span>{formatEuro(order.total)}</span>
+        </div>
+        <div className="pt-1 mt-1 border-t border-dashed border-black text-[10px] space-y-0.5">
+          {order.foodTax > 0 && (
+            <div className="flex justify-between">
+              <span>inkl. 7% MwSt. (Speisen):</span>
+              <span>{formatEuro(order.foodTax)}</span>
+            </div>
+          )}
+          {order.drinksTax > 0 && (
+            <div className="flex justify-between">
+              <span>inkl. 19% MwSt. (Getränke):</span>
+              <span>{formatEuro(order.drinksTax)}</span>
+            </div>
+          )}
+          <div className="flex justify-between">
+            <span>Netto:</span>
+            <span>{formatEuro(order.subtotal)}</span>
+          </div>
         </div>
       </div>
 

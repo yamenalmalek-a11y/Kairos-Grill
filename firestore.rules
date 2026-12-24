@@ -661,5 +661,131 @@ service cloud.firestore {
         existing().shopId == 'kairos_rostock' &&
         isStaff();
     }
+
+    function isValidMenuCategory(cat) {
+      return cat in [
+        'mezze',
+        'saj',
+        'sandwiches',
+        'grill',
+        'pizza',
+        'burger',
+        'kids_snacks',
+        'pasta',
+        'schnitzel',
+        'torten',
+        'drinks',
+        'catering'
+      ];
+    }
+
+    function isValidMenuItem(data) {
+      return data.keys().hasAll([
+          'shopId',
+          'dishId',
+          'deleted',
+          'isCustom',
+          'category',
+          'itemNumber',
+          'nameDe',
+          'nameAr',
+          'descDe',
+          'descAr',
+          'price',
+          'taxRate',
+          'unitDe',
+          'unitAr',
+          'image',
+          'updatedByUid',
+          'updatedByEmail',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'shopId',
+          'dishId',
+          'deleted',
+          'isCustom',
+          'category',
+          'itemNumber',
+          'nameDe',
+          'nameAr',
+          'descDe',
+          'descAr',
+          'price',
+          'taxRate',
+          'unitDe',
+          'unitAr',
+          'image',
+          'updatedByUid',
+          'updatedByEmail',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.shopId == 'kairos_rostock' &&
+        data.dishId is string &&
+        isValidId(data.dishId) &&
+        data.deleted is bool &&
+        data.isCustom is bool &&
+        isValidMenuCategory(data.category) &&
+        data.itemNumber is string &&
+        data.itemNumber.size() <= 16 &&
+        data.nameDe is string &&
+        data.nameDe.size() >= 1 &&
+        data.nameDe.size() <= 120 &&
+        data.nameAr is string &&
+        data.nameAr.size() >= 1 &&
+        data.nameAr.size() <= 120 &&
+        data.descDe is string &&
+        data.descDe.size() <= 400 &&
+        data.descAr is string &&
+        data.descAr.size() <= 400 &&
+        data.price is number &&
+        data.price >= 0 &&
+        data.price <= 5000 &&
+        data.taxRate in [0.07, 0.19] &&
+        data.unitDe is string &&
+        data.unitDe.size() <= 40 &&
+        data.unitAr is string &&
+        data.unitAr.size() <= 40 &&
+        isSafeVideoUrl(data.image) &&
+        data.updatedByUid is string &&
+        data.updatedByUid.size() >= 3 &&
+        data.updatedByUid.size() <= 128 &&
+        data.updatedByEmail is string &&
+        data.updatedByEmail.size() >= 3 &&
+        data.updatedByEmail.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /menuItems/{dishId} {
+      allow get: if isValidId(dishId) &&
+        existing().shopId == 'kairos_rostock';
+      allow list: if resource.data.shopId == 'kairos_rostock';
+      allow create: if isSignedIn() &&
+        isValidId(dishId) &&
+        isValidMenuItem(incoming()) &&
+        incoming().dishId == dishId &&
+        isStaff() &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedByEmail == request.auth.token.email.lower() &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isValidId(dishId) &&
+        isValidMenuItem(incoming()) &&
+        incoming().dishId == existing().dishId &&
+        incoming().shopId == existing().shopId &&
+        incoming().createdAt == existing().createdAt &&
+        isStaff() &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedByEmail == request.auth.token.email.lower() &&
+        incoming().updatedAt == request.time;
+      allow delete: if isSignedIn() &&
+        isValidId(dishId) &&
+        existing().shopId == 'kairos_rostock' &&
+        isStaff();
+    }
   }
 }

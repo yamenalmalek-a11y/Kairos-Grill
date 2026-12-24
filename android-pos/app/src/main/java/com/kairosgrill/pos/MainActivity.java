@@ -412,9 +412,16 @@ public class MainActivity extends Activity {
             return "بيانات الفاتورة فارغة.";
         }
 
-        final float bodySize = paperWidthMm >= 75 ? 24f : 21f;
-        final float titleSize = paperWidthMm >= 75 ? 34f : 28f;
-        final float bigSize = paperWidthMm >= 75 ? 30f : 26f;
+        final float bodySize = paperWidthMm >= 75 ? 26f : 24f;
+        final float headerSubSize = paperWidthMm >= 75 ? 24f : 22f;
+        final float titleSize = paperWidthMm >= 75 ? 36f : 32f;
+        final float bigSize = paperWidthMm >= 75 ? 32f : 28f;
+        final int sepLen = paperWidthMm >= 75 ? 32 : 24;
+        final String eqSep = new String(new char[sepLen]).replace("\0", "=") + "\n";
+        final String dashSep = new String(new char[sepLen]).replace("\0", "-") + "\n";
+        final int[] bodyColWidths = paperWidthMm >= 75 ? new int[] { 24, 10 } : new int[] { 18, 9 };
+        final int[] totalColWidths = paperWidthMm >= 75 ? new int[] { 20, 10 } : new int[] { 13, 9 };
+        final int[] colAlign = new int[] { 0, 2 };
 
         final CountDownLatch done = new CountDownLatch(1);
         final AtomicBoolean succeeded = new AtomicBoolean(false);
@@ -422,7 +429,7 @@ public class MainActivity extends Activity {
 
         try {
             service.printerInit(null);
-            setSunmiBold(service, false);
+            setSunmiBold(service, true);
             service.setAlignment(0, null);
             service.setFontSize(bodySize, null);
 
@@ -440,11 +447,22 @@ public class MainActivity extends Activity {
 
                 if (trimmed.startsWith("===")) {
                     inHeader = false;
-                    setSunmiBold(service, false);
+                    setSunmiBold(service, true);
                     service.setAlignment(1, null);
-                    service.setFontSize(bodySize, null);
-                    service.printText(rawLine + "\n", null);
+                    service.setFontSize(headerSubSize, null);
+                    service.printText(eqSep, null);
                     service.setAlignment(0, null);
+                    service.setFontSize(bodySize, null);
+                    continue;
+                }
+
+                if (trimmed.startsWith("---")) {
+                    setSunmiBold(service, true);
+                    service.setAlignment(1, null);
+                    service.setFontSize(headerSubSize, null);
+                    service.printText(dashSep, null);
+                    service.setAlignment(0, null);
+                    service.setFontSize(bodySize, null);
                     continue;
                 }
 
@@ -453,24 +471,54 @@ public class MainActivity extends Activity {
                     service.setFontSize(titleSize, null);
                     setSunmiBold(service, true);
                     service.printText(trimmed + "\n", null);
-                    setSunmiBold(service, false);
                     service.setFontSize(bodySize, null);
                     continue;
                 }
 
                 if (inHeader) {
                     service.setAlignment(1, null);
-                    service.setFontSize(bodySize - 2f, null);
+                    service.setFontSize(headerSubSize, null);
+                    setSunmiBold(service, true);
                     service.printText(trimmed + "\n", null);
                     continue;
                 }
 
-                if (trimmed.startsWith("BESTELLUNG #") || trimmed.startsWith("GESAMT")) {
+                if (trimmed.startsWith("BESTELLUNG #")) {
                     service.setAlignment(0, null);
                     service.setFontSize(bigSize, null);
                     setSunmiBold(service, true);
-                    service.printText(rawLine + "\n", null);
-                    setSunmiBold(service, false);
+                    service.printText(trimmed + "\n", null);
+                    service.setFontSize(bodySize, null);
+                    continue;
+                }
+
+                if (trimmed.startsWith("GESAMT")) {
+                    service.setAlignment(0, null);
+                    service.setFontSize(bigSize, null);
+                    setSunmiBold(service, true);
+                    String[] parts = trimmed.split("\\s{2,}", 2);
+                    if (parts.length == 2) {
+                        service.printColumnsString(
+                            new String[] { parts[0].trim(), parts[1].trim() },
+                            totalColWidths,
+                            colAlign,
+                            null
+                        );
+                    } else {
+                        java.util.regex.Matcher m = java.util.regex.Pattern
+                            .compile("^(.*?)\\s+([+\\-]?\\d+[.,]\\d{2}\\s*(?:€|EUR))$")
+                            .matcher(trimmed);
+                        if (m.matches()) {
+                            service.printColumnsString(
+                                new String[] { m.group(1).trim(), m.group(2).trim() },
+                                totalColWidths,
+                                colAlign,
+                                null
+                            );
+                        } else {
+                            service.printText(trimmed + "\n", null);
+                        }
+                    }
                     service.setFontSize(bodySize, null);
                     continue;
                 }
@@ -478,24 +526,47 @@ public class MainActivity extends Activity {
                 if (trimmed.startsWith("Vielen Dank") || trimmed.startsWith("Kairos Grill ·") || trimmed.startsWith("Kairos Grill -")) {
                     service.setAlignment(1, null);
                     service.setFontSize(bodySize, null);
-                    setSunmiBold(service, false);
+                    setSunmiBold(service, true);
                     service.printText(trimmed + "\n", null);
                     continue;
                 }
 
-                if (trimmed.startsWith("HINWEIS:") || trimmed.startsWith("TEST PRINT")) {
-                    service.setAlignment(0, null);
-                    service.setFontSize(bodySize, null);
-                    setSunmiBold(service, true);
-                    service.printText(rawLine + "\n", null);
-                    setSunmiBold(service, false);
-                    continue;
+                // Print label + Euro price lines using native two-column layout so prices stay crisp & right-aligned
+                if (trimmed.matches(".*\\s{2,}[+\\-]?\\d+[.,]\\d{2}\\s*(€|EUR)$")) {
+                    int splitPos = -1;
+                    for (int s = trimmed.length() - 2; s >= 1; s--) {
+                        if (trimmed.charAt(s) == ' ' && trimmed.charAt(s - 1) == ' ') {
+                            int start = s;
+                            while (start > 0 && trimmed.charAt(start - 1) == ' ') {
+                                start--;
+                            }
+                            String rightCandidate = trimmed.substring(s + 1).trim();
+                            if (rightCandidate.matches("^[+\\-]?\\d+[.,]\\d{2}\\s*(€|EUR)$")) {
+                                splitPos = start;
+                                break;
+                            }
+                        }
+                    }
+                    if (splitPos > 0) {
+                        String leftCol = trimmed.substring(0, splitPos).trim();
+                        String rightCol = trimmed.substring(splitPos).trim();
+                        service.setAlignment(0, null);
+                        service.setFontSize(bodySize, null);
+                        setSunmiBold(service, true);
+                        service.printColumnsString(
+                            new String[] { leftCol, rightCol },
+                            bodyColWidths,
+                            colAlign,
+                            null
+                        );
+                        continue;
+                    }
                 }
 
                 service.setAlignment(0, null);
                 service.setFontSize(bodySize, null);
-                setSunmiBold(service, false);
-                service.printText(rawLine + "\n", null);
+                setSunmiBold(service, true);
+                service.printText(trimmed + "\n", null);
             }
 
             if (qrData != null && !qrData.trim().isEmpty()) {
@@ -503,7 +574,8 @@ public class MainActivity extends Activity {
                     service.printText("\n", null);
                     service.setAlignment(1, null);
                     service.printQRCode(qrData.trim(), 6, 1, null);
-                    service.setFontSize(bodySize - 3f, null);
+                    service.setFontSize(headerSubSize, null);
+                    setSunmiBold(service, true);
                     service.printText("QR: Adresse / Kontakt\n", null);
                     service.setAlignment(0, null);
                 } catch (Throwable ignored) {

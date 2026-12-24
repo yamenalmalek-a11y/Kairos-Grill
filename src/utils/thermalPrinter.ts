@@ -42,17 +42,32 @@ function encodeCp858(text: string): number[] {
 function padColumns(left: string, right: string, totalCols: number): string {
   const cleanLeft = left.replace(/\s+/g, ' ').trim();
   const cleanRight = right.trim();
-  const maxLeft = Math.max(8, totalCols - cleanRight.length - 1);
-  if (cleanLeft.length <= maxLeft) {
+  const maxRightGap = cleanRight.length + 1;
+  const maxSingleLeft = Math.max(8, totalCols - maxRightGap);
+  if (cleanLeft.length <= maxSingleLeft) {
     const spaces = Math.max(1, totalCols - cleanLeft.length - cleanRight.length);
     return `${cleanLeft}${' '.repeat(spaces)}${cleanRight}`;
   }
-  // Wrap first part onto first line, remainder + right price on second line
-  const firstLine = cleanLeft.slice(0, totalCols);
-  const rest = `  ${cleanLeft.slice(totalCols).trim()}`;
-  const restTrunc = rest.slice(0, maxLeft);
-  const spaces = Math.max(1, totalCols - restTrunc.length - cleanRight.length);
-  return `${firstLine}\n${restTrunc}${' '.repeat(spaces)}${cleanRight}`;
+  // Word-wrap long item names neatly without cutting words in half
+  const lines: string[] = [];
+  let remaining = cleanLeft;
+  while (remaining.length > totalCols) {
+    let splitAt = remaining.lastIndexOf(' ', totalCols);
+    if (splitAt <= 4) {
+      splitAt = totalCols;
+    }
+    lines.push(remaining.slice(0, splitAt).trimEnd());
+    remaining = `  ${remaining.slice(splitAt).trimStart()}`;
+  }
+  if (remaining.length <= maxSingleLeft) {
+    const spaces = Math.max(1, totalCols - remaining.length - cleanRight.length);
+    lines.push(`${remaining}${' '.repeat(spaces)}${cleanRight}`);
+  } else {
+    lines.push(remaining);
+    const spaces = Math.max(0, totalCols - cleanRight.length);
+    lines.push(`${' '.repeat(spaces)}${cleanRight}`);
+  }
+  return lines.join('\n');
 }
 
 export function getReceiptOrderDate(order: OrderRecord): string {
@@ -124,17 +139,20 @@ export function buildThermalReceiptText(
     out.push(`HINWEIS: ${order.notes.trim()}`);
   }
 
+  const grossItemsTotal = Math.max(0, +(order.total - order.deliveryFee).toFixed(2));
   out.push(line);
-  out.push(padColumns('Zwischensumme (Netto)', formatEuro(order.subtotal), cols));
-  if (order.foodTax > 0) {
-    out.push(padColumns('MwSt 7% (Speisen)', `+${formatEuro(order.foodTax)}`, cols));
-  }
-  if (order.drinksTax > 0) {
-    out.push(padColumns('MwSt 19% (Getränke)', `+${formatEuro(order.drinksTax)}`, cols));
-  }
+  out.push(padColumns('Zwischensumme (inkl.)', formatEuro(grossItemsTotal), cols));
   out.push(padColumns('Liefergebühr', formatEuro(order.deliveryFee), cols));
   out.push(dblLine);
-  out.push(padColumns('GESAMT', formatEuro(order.total), cols));
+  out.push(padColumns('GESAMT (inkl. MwSt.)', formatEuro(order.total), cols));
+  out.push(line);
+  if (order.foodTax > 0) {
+    out.push(padColumns('inkl. 7% MwSt. (Speisen)', formatEuro(order.foodTax), cols));
+  }
+  if (order.drinksTax > 0) {
+    out.push(padColumns('inkl. 19% MwSt. (Getränke)', formatEuro(order.drinksTax), cols));
+  }
+  out.push(padColumns('Netto', formatEuro(order.subtotal), cols));
   out.push(dblLine);
   out.push('Vielen Dank für Ihre Bestellung!');
   out.push(`${KAIROS_INFO.brandName} · Rostock`);
@@ -208,15 +226,10 @@ export function buildThermalEscPosBase64(
     pushRaw(0x1b, 0x45, 0x00);
   }
 
-  // Totals
+  // Totals (Gross VAT-inclusive)
+  const grossItemsTotalEsc = Math.max(0, +(order.total - order.deliveryFee).toFixed(2));
   pushText(line);
-  pushText(`${padColumns('Netto', formatEuro(order.subtotal), cols)}\n`);
-  if (order.foodTax > 0) {
-    pushText(`${padColumns('MwSt 7%', `+${formatEuro(order.foodTax)}`, cols)}\n`);
-  }
-  if (order.drinksTax > 0) {
-    pushText(`${padColumns('MwSt 19%', `+${formatEuro(order.drinksTax)}`, cols)}\n`);
-  }
+  pushText(`${padColumns('Zwischensumme (inkl.)', formatEuro(grossItemsTotalEsc), cols)}\n`);
   pushText(`${padColumns('Lieferung', formatEuro(order.deliveryFee), cols)}\n`);
   pushText(dblLine);
 
@@ -224,6 +237,14 @@ export function buildThermalEscPosBase64(
   pushRaw(0x1b, 0x45, 0x01, 0x1d, 0x21, 0x01);
   pushText(`${padColumns('GESAMT', formatEuro(order.total), cols)}\n`);
   pushRaw(0x1d, 0x21, 0x00, 0x1b, 0x45, 0x00);
+  pushText(line);
+  if (order.foodTax > 0) {
+    pushText(`${padColumns('inkl. 7% MwSt.', formatEuro(order.foodTax), cols)}\n`);
+  }
+  if (order.drinksTax > 0) {
+    pushText(`${padColumns('inkl. 19% MwSt.', formatEuro(order.drinksTax), cols)}\n`);
+  }
+  pushText(`${padColumns('Netto', formatEuro(order.subtotal), cols)}\n`);
   pushText(dblLine);
 
   // Footer centered + Feed & Cut
@@ -316,13 +337,14 @@ export function buildThermalReceiptHtml(
       `
       : '';
 
+  const grossItemsTotalHtml = Math.max(0, +(order.total - order.deliveryFee).toFixed(2));
   const foodTaxHtml =
     order.foodTax > 0
-      ? `<div class="tot-row"><span>MwSt 7%:</span><span>+${escapeHtml(formatEuro(order.foodTax))}</span></div>`
+      ? `<div class="tot-row"><span>inkl. 7% MwSt.:</span><span>${escapeHtml(formatEuro(order.foodTax))}</span></div>`
       : '';
   const drinksTaxHtml =
     order.drinksTax > 0
-      ? `<div class="tot-row"><span>MwSt 19%:</span><span>+${escapeHtml(formatEuro(order.drinksTax))}</span></div>`
+      ? `<div class="tot-row"><span>inkl. 19% MwSt.:</span><span>${escapeHtml(formatEuro(order.drinksTax))}</span></div>`
       : '';
 
   const safeQrHtml =
@@ -505,11 +527,12 @@ export function buildThermalReceiptHtml(
     </div>
     ${notesHtml}
     <div class="totals-box">
-      <div class="tot-row"><span>Netto:</span><span>${escapeHtml(formatEuro(order.subtotal))}</span></div>
+      <div class="tot-row"><span>Zwischensumme (inkl.):</span><span>${escapeHtml(formatEuro(grossItemsTotalHtml))}</span></div>
+      <div class="tot-row"><span>Lieferung:</span><span>${escapeHtml(formatEuro(order.deliveryFee))}</span></div>
+      <div class="grand-row"><span>GESAMT (inkl. MwSt.)</span><span>${escapeHtml(formatEuro(order.total))}</span></div>
       ${foodTaxHtml}
       ${drinksTaxHtml}
-      <div class="tot-row"><span>Lieferung:</span><span>${escapeHtml(formatEuro(order.deliveryFee))}</span></div>
-      <div class="grand-row"><span>GESAMT</span><span>${escapeHtml(formatEuro(order.total))}</span></div>
+      <div class="tot-row"><span>Netto:</span><span>${escapeHtml(formatEuro(order.subtotal))}</span></div>
     </div>
     ${safeQrHtml}
     <div class="footer">

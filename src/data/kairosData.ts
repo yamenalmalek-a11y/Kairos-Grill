@@ -51,6 +51,7 @@ export interface KairosDish {
   highlightDe?: string;
   highlightAr?: string;
   featuredPhotoCard?: boolean;
+  priceIsGross?: boolean;
 }
 
 export interface CartEntry {
@@ -80,13 +81,14 @@ export const KAIROS_INFO = {
 
 export const KAIROS_ASSETS = {
   logoBanner: '/kairos-logo.png',
-  contactCard: '/assets/aistudio/Screenshot_________-_______bc0a979d.png',
-  collageGrill: '/assets/aistudio/Screenshot_________-_______38f90f4a.png',
-  cateringHero: '/assets/aistudio/Screenshot_________-_______28c6755e.png',
-  buffetInterior: '/assets/aistudio/Screenshot_________-_______3377619f.png',
-  promoVideo:
-    '/assets/aistudio/______________-_2.6K_views___29_reactions______________________________________________________________________________65f2d9c3.mp4',
-  introVideo: '/assets/aistudio/VID-20261215-WA0000_b8204920.mp4',
+  contactCard: '/assets/kairos-contact.jpg',
+  collageGrill: '/assets/kairos-collage.jpg',
+  cateringHero: '/assets/kairos-catering.jpg',
+  buffetInterior: '/assets/kairos-buffet.jpg',
+  promoVideo: '/assets/kairos-promo-fast.mp4',
+  promoVideoPoster: '/assets/kairos-promo-poster.jpg',
+  introVideo: '/assets/kairos-intro-fast.mp4',
+  introVideoPoster: '/assets/kairos-intro-poster.jpg',
 };
 
 export const MENU_CATEGORIES: Array<{
@@ -127,10 +129,10 @@ export const MENU_CATEGORIES: Array<{
   { id: 'torten', labelDe: 'Torten & Café', labelAr: 'التورتات والحلويات' },
   {
     id: 'drinks',
-    labelDe: 'Getränke (19%)',
-    labelAr: 'المشروبات (١٩٪)',
-    noteDe: 'Alle Getränke gekühlt serviert · zzgl. 19% MwSt.',
-    noteAr: 'جميع المشروبات باردة · يُضاف 19% ضريبة المشروبات',
+    labelDe: 'Getränke (inkl. 19%)',
+    labelAr: 'المشروبات (شامل ١٩٪)',
+    noteDe: 'Alle Getränke gekühlt serviert · inkl. 19% MwSt.',
+    noteAr: 'جميع المشروبات باردة · الأسعار شاملة 19% ضريبة القيمة المضافة',
   },
   { id: 'catering', labelDe: 'Catering & Feiern', labelAr: 'بوفيه ومناسبات' },
 ];
@@ -1844,6 +1846,26 @@ export const KAIROS_MENU: KairosDish[] = [
   },
 ];
 
+export function computeGrossPrice(basePrice: number, taxRate: 0.07 | 0.19): number {
+  const safe = Number.isFinite(basePrice) && basePrice >= 0 ? basePrice : 0;
+  return Math.round(safe * (1 + taxRate) * 100) / 100;
+}
+
+export function toGrossDish(dish: KairosDish): KairosDish {
+  if (dish.priceIsGross) return dish;
+  return {
+    ...dish,
+    price: computeGrossPrice(dish.price, dish.taxRate),
+    variants: dish.variants?.map((v) => ({
+      ...v,
+      price: computeGrossPrice(v.price, dish.taxRate),
+    })),
+    priceIsGross: true,
+  };
+}
+
+export const DEFAULT_GROSS_MENU: KairosDish[] = KAIROS_MENU.map(toGrossDish);
+
 export function formatEuro(amount: number): string {
   return `${amount.toFixed(2).replace('.', ',')} €`;
 }
@@ -1856,6 +1878,7 @@ export interface CartTotals {
   foodNet: number;
   drinksNet: number;
   subtotal: number;
+  grossSubtotal: number;
   foodTax: number;
   drinksTax: number;
   totalTax: number;
@@ -1867,34 +1890,44 @@ export function calculateCartTotals(
   items: CartEntry[],
   orderMode: 'delivery' | 'pickup'
 ): CartTotals {
-  let foodNet = 0;
-  let drinksNet = 0;
+  let foodGross = 0;
+  let drinksGross = 0;
 
   for (const entry of items) {
     const line = getEntryUnitPrice(entry) * entry.quantity;
     if (entry.dish.taxRate === 0.19) {
-      drinksNet += line;
+      drinksGross += line;
     } else {
-      foodNet += line;
+      foodGross += line;
     }
   }
 
+  const foodGrossRounded = +foodGross.toFixed(2);
+  const drinksGrossRounded = +drinksGross.toFixed(2);
+  const grossSubtotal = +(foodGrossRounded + drinksGrossRounded).toFixed(2);
+
+  const foodNet = +(foodGrossRounded / 1.07).toFixed(2);
+  const foodTax = +(foodGrossRounded - foodNet).toFixed(2);
+  const drinksNet = +(drinksGrossRounded / 1.19).toFixed(2);
+  const drinksTax = +(drinksGrossRounded - drinksNet).toFixed(2);
+
   const subtotal = +(foodNet + drinksNet).toFixed(2);
-  const foodTax = +(foodNet * 0.07).toFixed(2);
-  const drinksTax = +(drinksNet * 0.19).toFixed(2);
   const totalTax = +(foodTax + drinksTax).toFixed(2);
 
   const deliveryFee =
-    orderMode === 'pickup' || subtotal === 0 || subtotal >= KAIROS_INFO.freeDeliveryThreshold
+    orderMode === 'pickup' ||
+    grossSubtotal === 0 ||
+    grossSubtotal >= KAIROS_INFO.freeDeliveryThreshold
       ? 0
       : KAIROS_INFO.deliveryFee;
 
-  const total = +(subtotal + totalTax + deliveryFee).toFixed(2);
+  const total = +(grossSubtotal + deliveryFee).toFixed(2);
 
   return {
     foodNet,
     drinksNet,
     subtotal,
+    grossSubtotal,
     foodTax,
     drinksTax,
     totalTax,
@@ -1923,7 +1956,7 @@ export function buildWhatsAppOrderText(payload: WhatsAppOrderPayload): string {
   const itemLines = payload.items
     .map((entry, index) => {
       const unitPrice = getEntryUnitPrice(entry);
-      const taxLabel = entry.dish.taxRate === 0.19 ? '19%' : '7%';
+      const taxLabel = entry.dish.taxRate === 0.19 ? 'inkl. 19% MwSt.' : 'inkl. 7% MwSt.';
       const numPrefix = entry.dish.itemNumber ? `#${entry.dish.itemNumber} ` : '';
       const variantAr = entry.variant ? ` (${entry.variant.labelAr})` : '';
       const variantDe = entry.variant ? ` (${entry.variant.labelDe})` : '';
@@ -1961,13 +1994,14 @@ export function buildWhatsAppOrderText(payload: WhatsAppOrderPayload): string {
         ? 'مجاني (0,00 €)'
         : formatEuro(payload.totals.deliveryFee);
 
-  const taxLines: string[] = [];
+  const includedTaxLines: string[] = [];
   if (payload.totals.foodTax > 0) {
-    taxLines.push(`ضريبة الأكل (7% MwSt.): ${formatEuro(payload.totals.foodTax)}`);
+    includedTaxLines.push(`منها ضريبة طعام (7% MwSt.): ${formatEuro(payload.totals.foodTax)}`);
   }
   if (payload.totals.drinksTax > 0) {
-    taxLines.push(`ضريبة المشروبات (19% MwSt.): ${formatEuro(payload.totals.drinksTax)}`);
+    includedTaxLines.push(`منها ضريبة مشروبات (19% MwSt.): ${formatEuro(payload.totals.drinksTax)}`);
   }
+  includedTaxLines.push(`الصافي بدون ضريبة (Netto): ${formatEuro(payload.totals.subtotal)}`);
 
   const emailLine = payload.customerEmail?.trim()
     ? `📧 *البريد الإلكتروني:* ${payload.customerEmail.trim()}`
@@ -1982,13 +2016,13 @@ export function buildWhatsAppOrderText(payload: WhatsAppOrderPayload): string {
     ...(emailLine ? [emailLine] : []),
     `📍 *الموقع / العنوان:* ${locationLine}${mapsLine}`,
     ``,
-    `📋 *تفاصيل الفاتورة:*`,
+    `📋 *تفاصيل الفاتورة (الأسعار شاملة الضريبة):*`,
     itemLines,
     `━━━━━━━━━━━━━━━━━━━━`,
-    `المجموع الفرعي (صافي): ${formatEuro(payload.totals.subtotal)}`,
-    ...taxLines,
+    `المجموع الفرعي (شامل الضريبة): ${formatEuro(payload.totals.grossSubtotal)}`,
     `رسوم التوصيل: ${deliveryLine}`,
     `💰 *المجموع النهائي (شامل الضريبة): ${formatEuro(payload.totals.total)}*`,
+    ...includedTaxLines,
     ``,
     `💳 *طريقة الدفع:* ${paymentMethodLabel}${paymentLinkLine}${notesLine}`,
   ].join('\n');

@@ -730,23 +730,13 @@ export function CartDrawer({
 
               <div className="px-4 py-3 bg-[#0B0D0F]/60 border-t border-[#262B31] space-y-1.5 text-[13px]">
                 <div className="flex justify-between text-[#A3ACB3] tabular-nums">
-                  <span>{lang === 'ar' ? 'المجموع الفرعي (صافي)' : 'Zwischensumme (Netto)'}</span>
-                  <span>{formatEuro(dispatchedOrder.totals.subtotal)}</span>
+                  <span>
+                    {lang === 'ar'
+                      ? 'المجموع الفرعي (شامل الضريبة)'
+                      : 'Zwischensumme (inkl. MwSt.)'}
+                  </span>
+                  <span>{formatEuro(dispatchedOrder.totals.grossSubtotal)}</span>
                 </div>
-
-                {dispatchedOrder.totals.foodTax > 0 && (
-                  <div className="flex justify-between text-[#A3ACB3] tabular-nums">
-                    <span>{lang === 'ar' ? 'ضريبة الأكل (7%)' : 'MwSt. Speisen (7%)'}</span>
-                    <span>+{formatEuro(dispatchedOrder.totals.foodTax)}</span>
-                  </div>
-                )}
-
-                {dispatchedOrder.totals.drinksTax > 0 && (
-                  <div className="flex justify-between text-[#A3ACB3] tabular-nums">
-                    <span>{lang === 'ar' ? 'ضريبة المشروبات (19%)' : 'MwSt. Getränke (19%)'}</span>
-                    <span>+{formatEuro(dispatchedOrder.totals.drinksTax)}</span>
-                  </div>
-                )}
 
                 <div className="flex justify-between text-[#A3ACB3] tabular-nums">
                   <span>{lang === 'ar' ? 'رسوم التوصيل' : 'Liefergebühr'}</span>
@@ -760,8 +750,31 @@ export function CartDrawer({
                 </div>
 
                 <div className="flex justify-between items-center pt-2 border-t border-[#262B31] font-display text-[16px] font-extrabold text-[#F4F5F6] tabular-nums">
-                  <span>{lang === 'ar' ? 'المجموع النهائي' : 'Gesamtbetrag'}</span>
+                  <span>
+                    {lang === 'ar' ? 'المجموع النهائي (شامل الضريبة)' : 'Gesamtbetrag (inkl. MwSt.)'}
+                  </span>
                   <span className="text-[#FF8000]">{formatEuro(dispatchedOrder.totals.total)}</span>
+                </div>
+
+                <div className="pt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-[#A3ACB3]/85 tabular-nums">
+                  <span>
+                    {lang === 'ar' ? 'الصافي (Netto):' : 'Netto:'}{' '}
+                    {formatEuro(dispatchedOrder.totals.subtotal)}
+                  </span>
+                  <div className="flex flex-wrap gap-x-3">
+                    {dispatchedOrder.totals.foodTax > 0 && (
+                      <span>
+                        {lang === 'ar' ? 'منها 7%:' : 'inkl. 7% MwSt.:'}{' '}
+                        {formatEuro(dispatchedOrder.totals.foodTax)}
+                      </span>
+                    )}
+                    {dispatchedOrder.totals.drinksTax > 0 && (
+                      <span>
+                        {lang === 'ar' ? 'منها 19%:' : 'inkl. 19% MwSt.:'}{' '}
+                        {formatEuro(dispatchedOrder.totals.drinksTax)}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
@@ -1179,21 +1192,13 @@ export function CartDrawer({
                 </div>
                 <div className="pt-2 border-t border-[#262B31] space-y-1 text-[12px] tabular-nums">
                   <div className="flex justify-between text-[#A3ACB3]">
-                    <span>{lang === 'ar' ? 'المجموع الفرعي (صافي)' : 'Zwischensumme (Netto)'}</span>
-                    <span>{formatEuro(totals.subtotal)}</span>
+                    <span>
+                      {lang === 'ar'
+                        ? 'المجموع الفرعي (شامل الضريبة)'
+                        : 'Zwischensumme (inkl. MwSt.)'}
+                    </span>
+                    <span>{formatEuro(totals.grossSubtotal)}</span>
                   </div>
-                  {totals.foodTax > 0 && (
-                    <div className="flex justify-between text-[#A3ACB3]">
-                      <span>{lang === 'ar' ? 'ضريبة الأكل (7%)' : 'MwSt. Speisen (7%)'}</span>
-                      <span>+{formatEuro(totals.foodTax)}</span>
-                    </div>
-                  )}
-                  {totals.drinksTax > 0 && (
-                    <div className="flex justify-between text-[#A3ACB3]">
-                      <span>{lang === 'ar' ? 'ضريبة المشروبات (19%)' : 'MwSt. Getränke (19%)'}</span>
-                      <span>+{formatEuro(totals.drinksTax)}</span>
-                    </div>
-                  )}
                   <div className="flex justify-between text-[#A3ACB3]">
                     <span>{lang === 'ar' ? 'رسوم التوصيل' : 'Liefergebühr'}</span>
                     <span>
@@ -1210,7 +1215,7 @@ export function CartDrawer({
 
             {/* Footer Totals & Combined Tablet + WhatsApp Submit */}
             <div className="p-5 border-t border-[#262B31] bg-[#14171A] space-y-2 shrink-0">
-              {orderMode === 'delivery' && totals.subtotal < KAIROS_INFO.freeDeliveryThreshold && (
+              {orderMode === 'delivery' && totals.grossSubtotal < KAIROS_INFO.freeDeliveryThreshold && (
                 <p className="text-[11px] text-[#A3ACB3]">
                   {lang === 'ar'
                     ? `توصيل مجاني للطلبات فوق ${formatEuro(KAIROS_INFO.freeDeliveryThreshold)}`
@@ -1222,6 +1227,24 @@ export function CartDrawer({
                   {lang === 'ar' ? 'المجموع النهائي (شامل الضريبة)' : 'Gesamtbetrag (inkl. MwSt.)'}
                 </span>
                 <span className="text-[#FF8000]">{formatEuro(totals.total)}</span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-[#A3ACB3]/85 tabular-nums">
+                <span>
+                  {lang === 'ar' ? 'الصافي (Netto):' : 'Netto:'} {formatEuro(totals.subtotal)}
+                </span>
+                <div className="flex flex-wrap gap-x-3">
+                  {totals.foodTax > 0 && (
+                    <span>
+                      {lang === 'ar' ? 'منها 7%:' : 'inkl. 7% MwSt.:'} {formatEuro(totals.foodTax)}
+                    </span>
+                  )}
+                  {totals.drinksTax > 0 && (
+                    <span>
+                      {lang === 'ar' ? 'منها 19%:' : 'inkl. 19% MwSt.:'}{' '}
+                      {formatEuro(totals.drinksTax)}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <button

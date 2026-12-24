@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   MapPin,
@@ -23,10 +23,10 @@ import {
 } from 'lucide-react';
 import {
   CartEntry,
+  DEFAULT_GROSS_MENU,
   DishVariant,
   KAIROS_ASSETS,
   KAIROS_INFO,
-  KAIROS_MENU,
   KairosDish,
   MENU_CATEGORIES,
   MenuCategoryId,
@@ -39,14 +39,19 @@ import { CartDrawer } from '@/src/components/CartDrawer';
 import { OfflineIndicator } from '@/src/components/OfflineIndicator';
 import { VideoShowcase } from '@/src/components/VideoShowcase';
 import { IntroVideoModal } from '@/src/components/IntroVideoModal';
-import { AdminDashboard } from '@/src/components/AdminDashboard';
+const AdminDashboard = lazy(() =>
+  import('@/src/components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
 import { CustomerOrderTracker } from '@/src/components/CustomerOrderTracker';
 import { ManagementModal } from '@/src/components/ManagementModal';
 import { DatenschutzModal } from '@/src/components/DatenschutzModal';
 import {
+  MenuItemOverrideRecord,
   PromoCampaignRecord,
+  applyMenuOverrides,
   isSafePromoVideoUrl,
   prefetchKitchenPublicKey,
+  subscribeMenuItems,
   subscribePublicPromoCampaigns,
 } from '@/src/services/kairosFirebase';
 import {
@@ -114,7 +119,9 @@ function MenuCardAction({
           </span>
           <span className="text-[11px] text-[#A3ACB3] ms-1.5 tabular-nums">
             / {selectedVariant ? (lang === 'ar' ? selectedVariant.labelAr : selectedVariant.labelDe) : lang === 'ar' ? dish.unitAr : dish.unitDe} ·{' '}
-            {dish.taxRate === 0.19 ? '19%' : '7%'}
+            {lang === 'ar'
+              ? `شامل ${dish.taxRate === 0.19 ? '19%' : '7%'}`
+              : `inkl. ${dish.taxRate === 0.19 ? '19%' : '7%'}`}
           </span>
         </div>
 
@@ -180,6 +187,11 @@ export default function App() {
     return localStorage.getItem('kairos_active_order_id');
   });
   const [promoCampaigns, setPromoCampaigns] = useState<PromoCampaignRecord[]>([]);
+  const [menuOverrides, setMenuOverrides] = useState<MenuItemOverrideRecord[]>([]);
+  const liveMenu = useMemo(
+    () => applyMenuOverrides(DEFAULT_GROSS_MENU, menuOverrides),
+    [menuOverrides]
+  );
   const handleCloseIntroVideo = useCallback(() => setShowIntroVideo(false), []);
 
   useEffect(() => {
@@ -191,6 +203,15 @@ export default function App() {
     return subscribePublicPromoCampaigns((campaigns) => {
       setPromoCampaigns(campaigns);
     });
+  }, []);
+
+  useEffect(() => {
+    return subscribeMenuItems(
+      (overrides) => {
+        setMenuOverrides(overrides);
+      },
+      () => {}
+    );
   }, []);
 
   useEffect(() => {
@@ -265,9 +286,9 @@ export default function App() {
 
   const cartCount = cart.reduce((sum, entry) => sum + entry.quantity, 0);
   const cartTotals = calculateCartTotals(cart, 'delivery');
-  const cartItemsWithTax = cartTotals.subtotal + cartTotals.totalTax;
+  const cartItemsWithTax = cartTotals.grossSubtotal;
 
-  const filteredMenu = KAIROS_MENU.filter((dish) => {
+  const filteredMenu = liveMenu.filter((dish) => {
     if (activeCategory !== 'all' && dish.category !== activeCategory) return false;
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
@@ -324,11 +345,24 @@ export default function App() {
   if (isAdminView && isStaff) {
     return (
       <>
-        <AdminDashboard
-          lang={lang}
-          onChangeLang={setLang}
-          onExitAdmin={() => setIsAdminView(false)}
-        />
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#0B0D0F] text-[#F4F5F6] flex items-center justify-center p-6">
+              <div className="text-center space-y-2">
+                <div className="w-8 h-8 mx-auto rounded-full border-2 border-[#FF8000] border-t-transparent animate-spin" />
+                <p className="text-sm text-[#A3ACB3]">
+                  {lang === 'ar' ? 'جاري تحميل لوحة الإدارة...' : 'Verwaltung wird geladen...'}
+                </p>
+              </div>
+            </div>
+          }
+        >
+          <AdminDashboard
+            lang={lang}
+            onChangeLang={setLang}
+            onExitAdmin={() => setIsAdminView(false)}
+          />
+        </Suspense>
         <OfflineIndicator lang={lang} />
       </>
     );
@@ -698,6 +732,7 @@ export default function App() {
         {/* Video Showcase Section */}
         <VideoShowcase
           lang={lang}
+          deferPlayback={showIntroVideo}
           onJumpToCategory={(category) => {
             setActiveCategory(category);
             setSearchQuery('');
@@ -713,8 +748,8 @@ export default function App() {
               </h2>
               <p className="text-[14px] text-[#A3ACB3] mt-1">
                 {lang === 'ar'
-                  ? 'الأسعار باليورو (€) · يُضاف ٧٪ ضريبة للطعام و١٩٪ للمشروبات'
-                  : 'Alle Preise netto in Euro (€) zzgl. 7% MwSt. (Speisen) & 19% MwSt. (Getränke)'}
+                  ? 'جميع الأسعار النهائية باليورو (€) شاملة الضريبة (7% للطعام و19% للمشروبات)'
+                  : 'Alle Preise in Euro (€) inkl. 7% MwSt. (Speisen) bzw. 19% MwSt. (Getränke)'}
               </p>
             </div>
 
@@ -952,7 +987,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    const cateringDish = KAIROS_MENU.find((d) => d.id === 'catering-party-platte');
+                    const cateringDish = liveMenu.find((d) => d.id === 'catering-party-platte');
                     if (cateringDish) {
                       handleAddToCart(cateringDish);
                       setIsCartOpen(true);
