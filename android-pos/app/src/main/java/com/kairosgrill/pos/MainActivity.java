@@ -107,7 +107,7 @@ import java.util.zip.ZipFile;
 
 public class MainActivity extends Activity {
 
-    private static final String POS_ADMIN_URL = "https://kairos-grill.vercel.app/admin.html";
+    private static final String POS_ADMIN_URL = "https://kairos-grill.pages.dev/admin.html";
     private static final String WEBVIEW_DOWNLOAD_URL = "https://www.apkmirror.com/apk/google-inc/android-system-webview/";
     private static final String CHROME_PACKAGE = "com.android.chrome";
     private static final String PRINT_SPOOLER_PACKAGE = "com.android.printspooler";
@@ -2405,7 +2405,7 @@ public class MainActivity extends Activity {
             });
 
             receiptWebView.loadDataWithBaseURL(
-                "https://kairos-grill.vercel.app/",
+                "https://kairos-grill.pages.dev/",
                 htmlDocument,
                 "text/html",
                 "UTF-8",

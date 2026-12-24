@@ -268,7 +268,7 @@ export function AdminPromotionsSection({
     '';
 
   const siteOrigin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://kairos-grill.vercel.app';
+    typeof window !== 'undefined' ? window.location.origin : 'https://kairos-grill.pages.dev';
 
   const fullBroadcastText = useMemo(() => {
     const lines = [
