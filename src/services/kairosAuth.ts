@@ -1,7 +1,14 @@
+import { deleteApp, initializeApp } from 'firebase/app';
 import {
   User,
+  createUserWithEmailAndPassword,
+  getAuth,
   getRedirectResult,
   onAuthStateChanged,
+  reload,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -22,6 +29,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
+import firebaseConfig from '@/firebase-applet-config.json';
 import { OperationType, auth, db, googleProvider, handleFirestoreError } from '@/src/firebase';
 import { sha256Base64 } from '@/src/utils/kitchenCrypto';
 
@@ -98,8 +106,47 @@ export function formatAuthErrorMessage(err: unknown, lang: 'ar' | 'de'): string 
   }
   if (code === 'auth/operation-not-allowed') {
     return lang === 'ar'
-      ? 'تسجيل الدخول عبر Google غير مفعّل في Firebase Console (Authentication -> Sign-in method -> Google).'
-      : 'Google-Anmeldung ist in der Firebase Console (Authentication -> Sign-in method) noch nicht aktiviert.';
+      ? 'طريقة تسجيل الدخول غير مفعّلة بعد في Firebase Console (Authentication -> Sign-in method -> فعّل Email/Password و Google).'
+      : 'Diese Anmeldemethode ist in der Firebase Console (Authentication -> Sign-in method) noch nicht aktiviert.';
+  }
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found'
+  ) {
+    return lang === 'ar'
+      ? 'البريد الإلكتروني أو كلمة المرور غير صحيحة. تأكد من كتابتهما بشكل صحيح، أو اطلب من المالك تعيين كلمة مرور لحسابك من قسم المشرفين.'
+      : 'E-Mail oder Passwort ist falsch. Bitte prüfen oder vom Inhaber ein Passwort festlegen lassen.';
+  }
+  if (code === 'auth/email-already-in-use') {
+    return lang === 'ar'
+      ? 'هذا البريد مسجّل بالفعل. انتقل إلى «تسجيل دخول» أو اضغط «نسيت كلمة المرور؟» لإعادة تعيينها.'
+      : 'Diese E-Mail ist bereits registriert. Bitte melden Sie sich an oder nutzen Sie „Passwort vergessen?“.';
+  }
+  if (code === 'auth/weak-password') {
+    return lang === 'ar'
+      ? 'كلمة المرور ضعيفة. يرجى اختيار كلمة مرور من 6 أحرف على الأقل.'
+      : 'Das Passwort ist zu schwach. Bitte mindestens 6 Zeichen wählen.';
+  }
+  if (code === 'auth/invalid-email') {
+    return lang === 'ar'
+      ? 'صيغة البريد الإلكتروني غير صحيحة.'
+      : 'Bitte geben Sie eine gültige E-Mail-Adresse ein.';
+  }
+  if (code === 'auth/missing-password') {
+    return lang === 'ar'
+      ? 'يرجى إدخال كلمة المرور.'
+      : 'Bitte geben Sie ein Passwort ein.';
+  }
+  if (code === 'auth/user-disabled') {
+    return lang === 'ar'
+      ? 'تم تعطيل هذا الحساب من قبل الإدارة.'
+      : 'Dieses Konto wurde deaktiviert.';
+  }
+  if (code === 'auth/too-many-requests') {
+    return lang === 'ar'
+      ? 'محاولات كثيرة متتالية. انتظر قليلاً ثم حاول مرة أخرى.'
+      : 'Zu viele Versuche. Bitte kurz warten und erneut versuchen.';
   }
   if (code === 'auth/popup-blocked') {
     return lang === 'ar'
@@ -113,13 +160,13 @@ export function formatAuthErrorMessage(err: unknown, lang: 'ar' | 'de'): string 
   }
   if (code === 'auth/network-request-failed') {
     return lang === 'ar'
-      ? 'تعذر الاتصال بخدمة Google بسبب ضعف أو انقطاع الإنترنت.'
-      : 'Netzwerkfehler bei der Verbindung zu Google. Bitte Internet prüfen.';
+      ? 'تعذر الاتصال بسبب ضعف أو انقطاع الإنترنت.'
+      : 'Netzwerkfehler. Bitte Internetverbindung prüfen.';
   }
 
   return lang === 'ar'
-    ? `تعذر تسجيل الدخول${code ? ` (${code})` : ''}. حاول مرة أخرى.`
-    : `Anmeldung fehlgeschlagen${code ? ` (${code})` : ''}. Bitte erneut versuchen.`;
+    ? `تعذر إتمام العملية${code ? ` (${code})` : ''}. حاول مرة أخرى.`
+    : `Vorgang fehlgeschlagen${code ? ` (${code})` : ''}. Bitte erneut versuchen.`;
 }
 
 export function subscribeAuthSession(
@@ -141,6 +188,55 @@ export function subscribeAuthSession(
       onChange({ ready: true, user, role });
     });
   });
+}
+
+export async function signInWithEmailPassword(email: string, password: string): Promise<User> {
+  const cleanEmail = email.trim().toLowerCase();
+  const credential = await signInWithEmailAndPassword(auth, cleanEmail, password);
+  return credential.user;
+}
+
+export async function registerWithEmailPassword(
+  email: string,
+  password: string
+): Promise<{ user: User; verificationSent: boolean }> {
+  const cleanEmail = email.trim().toLowerCase();
+  const credential = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+  let verificationSent = false;
+  try {
+    await sendEmailVerification(credential.user);
+    verificationSent = true;
+  } catch {
+    verificationSent = false;
+  }
+  return { user: credential.user, verificationSent };
+}
+
+export async function sendVerificationEmailToCurrentUser(): Promise<void> {
+  const current = auth.currentUser;
+  if (!current) {
+    throw new Error('NO_USER');
+  }
+  await sendEmailVerification(current);
+}
+
+export async function sendPasswordResetForEmail(email: string): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  await sendPasswordResetEmail(auth, cleanEmail);
+}
+
+export async function refreshCurrentUserAuthSession(): Promise<{
+  user: User | null;
+  role: StaffRole;
+}> {
+  const current = auth.currentUser;
+  if (!current) {
+    return { user: null, role: 'guest' };
+  }
+  await reload(current);
+  await current.getIdToken(true);
+  const role = await resolveUserStaffRole(current);
+  return { user: current, role };
 }
 
 export async function signInWithGoogleAccount(options?: {
@@ -238,6 +334,56 @@ export async function addSupervisor(params: {
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export type ProvisionSupervisorResult =
+  | 'created'
+  | 'created_no_email'
+  | 'already_exists';
+
+/**
+ * Creates a supervisor's Email/Password Firebase Auth account using an isolated
+ * secondary Firebase App instance so the currently signed-in owner is never logged out.
+ * Passwords are sent directly to Firebase Auth and are NEVER stored in Firestore.
+ */
+export async function provisionSupervisorAuthAccount(
+  email: string,
+  password: string
+): Promise<ProvisionSupervisorResult> {
+  const cleanEmail = email.trim().toLowerCase().slice(0, 160);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('INVALID_EMAIL');
+  }
+  if (password.length < 6) {
+    throw new Error('WEAK_PASSWORD');
+  }
+
+  const secondaryName = `kairos-sup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const secondaryApp = initializeApp(firebaseConfig, secondaryName);
+  const secondaryAuth = getAuth(secondaryApp);
+
+  try {
+    const credential = await createUserWithEmailAndPassword(
+      secondaryAuth,
+      cleanEmail,
+      password
+    );
+    try {
+      await sendEmailVerification(credential.user);
+      return 'created';
+    } catch {
+      return 'created_no_email';
+    }
+  } catch (err) {
+    const code = getAuthErrorCode(err);
+    if (code === 'auth/email-already-in-use') {
+      return 'already_exists';
+    }
+    throw err;
+  } finally {
+    await signOut(secondaryAuth).catch(() => {});
+    await deleteApp(secondaryApp).catch(() => {});
   }
 }
 

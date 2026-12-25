@@ -17,7 +17,9 @@ import {
   ShieldCheck,
   LogIn,
   LogOut,
+  Mail,
   Megaphone,
+  RefreshCw,
   User as UserIcon,
   LayoutGrid,
 } from 'lucide-react';
@@ -57,10 +59,13 @@ import {
 import {
   StaffRole,
   formatAuthErrorMessage,
+  refreshCurrentUserAuthSession,
+  sendVerificationEmailToCurrentUser,
   signInWithGoogleAccount,
   signOutAccount,
   subscribeAuthSession,
 } from '@/src/services/kairosAuth';
+import { EmailPasswordAuthForm } from '@/src/components/EmailPasswordAuthForm';
 
 function makeCartKey(dishId: string, variant?: DishVariant): string {
   return variant ? `${dishId}__${variant.id}` : dishId;
@@ -175,6 +180,7 @@ export default function App() {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [authSession, setAuthSession] = useState<{
     ready: boolean;
     user: User | null;
@@ -320,6 +326,7 @@ export default function App() {
 
   const handleGoogleLogin = async () => {
     setAuthError(null);
+    setAuthNotice(null);
     setAuthBusy(true);
     try {
       await signInWithGoogleAccount({ allowRedirectFallback: true });
@@ -331,8 +338,55 @@ export default function App() {
     }
   };
 
+  const handleSendVerificationEmail = async () => {
+    setAuthError(null);
+    setAuthNotice(null);
+    setAuthBusy(true);
+    try {
+      await sendVerificationEmailToCurrentUser();
+      setAuthNotice(
+        lang === 'ar'
+          ? 'تم إرسال رابط التفعيل إلى بريدك الإلكتروني (تحقق من الوارد ومجلد Spam/Junk).'
+          : 'Bestätigungslink gesendet (bitte auch Spam/Junk prüfen).'
+      );
+    } catch (err) {
+      setAuthError(formatAuthErrorMessage(err, lang));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleCheckEmailVerified = async () => {
+    setAuthError(null);
+    setAuthNotice(null);
+    setAuthBusy(true);
+    try {
+      const refreshed = await refreshCurrentUserAuthSession();
+      setAuthSession({ ready: true, user: refreshed.user, role: refreshed.role });
+      if (refreshed.user && !refreshed.user.emailVerified) {
+        setAuthNotice(
+          lang === 'ar'
+            ? 'لم يتم تأكيد البريد الإلكتروني بعد. افتح رابط التفعيل من بريدك ثم حاول مرة أخرى.'
+            : 'Die E-Mail wurde noch nicht bestätigt. Bitte zuerst den Link in Ihrem Postfach öffnen.'
+        );
+      } else if (refreshed.role === 'owner' || refreshed.role === 'supervisor') {
+        setIsAuthModalOpen(false);
+        autoOpenedStaffUidRef.current = refreshed.user?.uid ?? null;
+        setIsAdminView(true);
+      } else {
+        setIsAuthModalOpen(false);
+      }
+    } catch (err) {
+      setAuthError(formatAuthErrorMessage(err, lang));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
   const handleSignOut = async () => {
     setAuthBusy(true);
+    setAuthError(null);
+    setAuthNotice(null);
     try {
       await signOutAccount();
     } finally {
@@ -504,6 +558,19 @@ export default function App() {
                     <span className="text-[12px] font-semibold text-[#F4F5F6] max-w-[140px] truncate">
                       {authSession.user.displayName || authSession.user.email}
                     </span>
+                    {!authSession.user.emailVerified && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuthError(null);
+                          setAuthNotice(null);
+                          setIsAuthModalOpen(true);
+                        }}
+                        className="px-2 py-1 rounded-[8px] bg-[#FF8000]/15 text-[11px] font-bold text-[#FF8000] hover:bg-[#FF8000]/25 whitespace-nowrap transition-colors"
+                      >
+                        {lang === 'ar' ? 'تفعيل البريد' : 'Bestätigen'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => void handleSignOut()}
@@ -520,6 +587,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setAuthError(null);
+                      setAuthNotice(null);
                       setIsAuthModalOpen(true);
                     }}
                     className="h-9 px-3 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[12px] font-bold text-[#F4F5F6] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
@@ -1232,23 +1300,33 @@ export default function App() {
         onClose={() => setIsDatenschutzOpen(false)}
       />
 
-      {/* Optional Account Sign-In Modal */}
+      {/* Account Sign-In & Email Verification Modal */}
       {isAuthModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs overflow-y-auto"
           role="dialog"
           aria-modal="true"
           aria-label={lang === 'ar' ? 'تسجيل الدخول' : 'Anmelden'}
         >
-          <div className="w-full max-w-sm bg-[#14171A] border border-[#262B31] rounded-[16px] shadow-2xl overflow-hidden text-[#F4F5F6]">
+          <div className="w-full max-w-sm bg-[#14171A] border border-[#262B31] rounded-[16px] shadow-2xl overflow-hidden text-[#F4F5F6] my-auto">
             <div className="px-5 py-4 border-b border-[#262B31] flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-[12px] bg-[#FF8000]/15 text-[#FF8000] flex items-center justify-center">
-                  <LogIn className="w-4 h-4" />
+                  {authSession.user && !authSession.user.emailVerified ? (
+                    <Mail className="w-4 h-4" />
+                  ) : (
+                    <LogIn className="w-4 h-4" />
+                  )}
                 </div>
                 <div>
                   <h2 className="font-display text-[16px] font-bold">
-                    {lang === 'ar' ? 'تسجيل الدخول (اختياري)' : 'Anmelden (Optional)'}
+                    {authSession.user && !authSession.user.emailVerified
+                      ? lang === 'ar'
+                        ? 'تأكيد البريد الإلكتروني'
+                        : 'E-Mail bestätigen'
+                      : lang === 'ar'
+                        ? 'تسجيل الدخول'
+                        : 'Anmelden'}
                   </h2>
                   <p className="text-[11px] text-[#A3ACB3]">Kairos Grill Rostock</p>
                 </div>
@@ -1264,43 +1342,119 @@ export default function App() {
             </div>
 
             <div className="p-5 space-y-4">
-              <p className="text-[13px] text-[#A3ACB3] leading-relaxed">
-                {lang === 'ar'
-                  ? 'يمكنك التصفح والطلب مباشرة كزائر دون تسجيل، أو تسجيل الدخول بحساب Google لحفظ اسمك عند الطلب.'
-                  : 'Sie können auch ohne Konto als Gast bestellen oder sich optional mit Google anmelden.'}
-              </p>
+              {authNotice && (
+                <div className="p-3 rounded-[10px] bg-[#22C55E]/15 border border-[#22C55E]/35 text-[12px] text-[#4ADE80] font-semibold leading-relaxed">
+                  {authNotice}
+                </div>
+              )}
 
               {authError && (
-                <div className="p-3 rounded-[10px] bg-red-500/15 border border-red-500/35 text-[12px] text-red-300 font-semibold">
+                <div className="p-3 rounded-[10px] bg-red-500/15 border border-red-500/35 text-[12px] text-red-300 font-semibold leading-relaxed">
                   {authError}
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={() => void handleGoogleLogin()}
-                disabled={authBusy}
-                className="w-full h-12 px-4 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[14px] flex items-center justify-center gap-2 shadow-[0_6px_18px_rgba(255,128,0,0.28)] transition-colors"
-              >
-                <LogIn className="w-4 h-4" />
-                <span>
-                  {authBusy
-                    ? lang === 'ar'
-                      ? 'جاري تسجيل الدخول...'
-                      : 'Anmeldung läuft...'
-                    : lang === 'ar'
-                      ? 'تسجيل الدخول بحساب Google'
-                      : 'Mit Google anmelden'}
-                </span>
-              </button>
+              {authSession.user && !authSession.user.emailVerified ? (
+                <div className="space-y-3">
+                  <p className="text-[13px] text-[#A3ACB3] leading-relaxed">
+                    {lang === 'ar'
+                      ? 'أرسلنا رابط تفعيل إلى بريدك الإلكتروني. افتح الرسالة (وتحقق من مجلد Spam / Junk أيضاً) واضغط الرابط، ثم اضغط الزر بالأسفل:'
+                      : 'Bitte öffnen Sie den Bestätigungslink in Ihrem Postfach (auch Spam/Junk prüfen) und tippen Sie anschließend unten auf den Button:'}
+                  </p>
+                  <div className="p-3 rounded-[12px] bg-[#1C2024] border border-[#FF8000]/40 text-center">
+                    <p className="text-[13px] font-bold text-[#FF8000] break-all" dir="ltr">
+                      {authSession.user.email}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCheckEmailVerified()}
+                    disabled={authBusy}
+                    className="w-full h-12 px-4 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[14px] flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${authBusy ? 'animate-spin' : ''}`} />
+                    <span>
+                      {lang === 'ar'
+                        ? 'تحققت من الإيميل — متابعة'
+                        : 'Bestätigung prüfen & weiter'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSendVerificationEmail()}
+                    disabled={authBusy}
+                    className="w-full h-10 px-4 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] disabled:opacity-60 border border-[#262B31] text-[12px] font-bold text-[#F4F5F6] flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Mail className="w-3.5 h-3.5 text-[#FF8000]" />
+                    <span>
+                      {lang === 'ar'
+                        ? 'إعادة إرسال رابط التفعيل'
+                        : 'Bestätigungslink erneut senden'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleSignOut();
+                      setIsAuthModalOpen(false);
+                    }}
+                    className="w-full h-10 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[12px] font-bold text-[#A3ACB3] hover:text-[#F4F5F6] transition-colors"
+                  >
+                    {lang === 'ar' ? 'تسجيل الخروج' : 'Abmelden'}
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <p className="text-[12.5px] text-[#A3ACB3] leading-relaxed">
+                    {lang === 'ar'
+                      ? 'للإدارة والمشرفين أو الزبائن: يمكنك الدخول بالبريد الإلكتروني وكلمة المرور (Yahoo / Gmail / غيره) أو بحساب Google، أو المتابعة كزائر.'
+                      : 'Mit E-Mail & Passwort oder Google anmelden — oder einfach als Gast bestellen.'}
+                  </p>
 
-              <button
-                type="button"
-                onClick={() => setIsAuthModalOpen(false)}
-                className="w-full h-10 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[12px] font-bold text-[#A3ACB3] hover:text-[#F4F5F6] transition-colors"
-              >
-                {lang === 'ar' ? 'المتابعة كزائر' : 'Als Gast fortfahren'}
-              </button>
+                  <EmailPasswordAuthForm
+                    lang={lang}
+                    busy={authBusy}
+                    setBusy={setAuthBusy}
+                    onError={setAuthError}
+                    onNotice={setAuthNotice}
+                    onAuthenticated={(user) => {
+                      if (user.emailVerified) {
+                        setIsAuthModalOpen(false);
+                      }
+                    }}
+                  />
+
+                  <div className="flex items-center gap-3">
+                    <span className="flex-1 h-px bg-[#262B31]" />
+                    <span className="text-[11px] font-bold text-[#A3ACB3]">
+                      {lang === 'ar' ? 'أو' : 'oder'}
+                    </span>
+                    <span className="flex-1 h-px bg-[#262B31]" />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleGoogleLogin()}
+                    disabled={authBusy}
+                    className="w-full h-11 px-4 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] disabled:opacity-60 border border-[#262B31] text-[#F4F5F6] font-display font-bold text-[13px] flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <LogIn className="w-4 h-4 text-[#FF8000]" />
+                    <span>
+                      {lang === 'ar'
+                        ? 'المتابعة بحساب Google'
+                        : 'Mit Google fortfahren'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsAuthModalOpen(false)}
+                    className="w-full h-10 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[12px] font-bold text-[#A3ACB3] hover:text-[#F4F5F6] transition-colors"
+                  >
+                    {lang === 'ar' ? 'المتابعة كزائر' : 'Als Gast fortfahren'}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>

@@ -8,6 +8,8 @@ import {
   ChefHat,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   KeyRound,
   LayoutGrid,
   Lock,
@@ -43,7 +45,11 @@ import {
   SupervisorRecord,
   addSupervisor,
   formatAuthErrorMessage,
+  getAuthErrorCode,
+  provisionSupervisorAuthAccount,
+  refreshCurrentUserAuthSession,
   removeSupervisor,
+  sendVerificationEmailToCurrentUser,
   signInWithGoogleAccount,
   signOutAccount,
   subscribeAuthSession,
@@ -89,6 +95,7 @@ import {
 } from '@/src/components/ThermalReceiptModal';
 import { AdminPromotionsSection } from '@/src/components/AdminPromotionsSection';
 import { AdminMenuSection } from '@/src/components/AdminMenuSection';
+import { EmailPasswordAuthForm } from '@/src/components/EmailPasswordAuthForm';
 
 interface AdminDashboardProps {
   lang: 'ar' | 'de';
@@ -199,6 +206,7 @@ export function AdminDashboard({
   }>({ ready: false, user: null, role: 'guest' });
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   const [vaultChecking, setVaultChecking] = useState(true);
   const [vaultExists, setVaultExists] = useState(false);
@@ -273,9 +281,18 @@ export function AdminDashboard({
   // Supervisor management state (Owner only)
   const [supEmail, setSupEmail] = useState('');
   const [supName, setSupName] = useState('');
+  const [supPassword, setSupPassword] = useState('');
+  const [showSupPassword, setShowSupPassword] = useState(false);
   const [supSubmitting, setSupSubmitting] = useState(false);
   const [supStatus, setSupStatus] = useState<{ text: string; isError: boolean } | null>(null);
   const [confirmRemoveSupId, setConfirmRemoveSupId] = useState<string | null>(null);
+  const [pwSupId, setPwSupId] = useState<string | null>(null);
+  const [pwDraft, setPwDraft] = useState('');
+  const [showPwDraft, setShowPwDraft] = useState(false);
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwStatusById, setPwStatusById] = useState<
+    Record<string, { text: string; isError: boolean }>
+  >({});
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const isStaffAuthorized = authState.role === 'owner' || authState.role === 'supervisor';
@@ -663,6 +680,7 @@ export function AdminDashboard({
 
   const handleGoogleAdminLogin = async () => {
     setAuthError(null);
+    setAuthNotice(null);
     setAuthBusy(true);
     try {
       await signInWithGoogleAccount({ allowRedirectFallback: isDedicatedLauncherPage });
@@ -676,9 +694,49 @@ export function AdminDashboard({
   const handleSwitchGoogleAccount = async () => {
     setAuthBusy(true);
     setAuthError(null);
+    setAuthNotice(null);
     try {
       await signOutAccount();
       await signInWithGoogleAccount({ allowRedirectFallback: isDedicatedLauncherPage });
+    } catch (err) {
+      setAuthError(formatAuthErrorMessage(err, lang));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSendVerificationEmail = async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    setAuthNotice(null);
+    try {
+      await sendVerificationEmailToCurrentUser();
+      setAuthNotice(
+        lang === 'ar'
+          ? 'تم إرسال رابط التفعيل إلى بريدك الإلكتروني. افتح الرسالة (وتحقق من مجلد Spam/Junk أيضاً) واضغط الرابط ثم عد واضغط «تحققت من الإيميل».'
+          : 'Bestätigungslink wurde gesendet. Bitte Postfach (auch Spam/Junk) prüfen, Link öffnen und danach auf „Bestätigung prüfen“ tippen.'
+      );
+    } catch (err) {
+      setAuthError(formatAuthErrorMessage(err, lang));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleCheckEmailVerified = async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    setAuthNotice(null);
+    try {
+      const refreshed = await refreshCurrentUserAuthSession();
+      setAuthState({ ready: true, user: refreshed.user, role: refreshed.role });
+      if (refreshed.user && !refreshed.user.emailVerified) {
+        setAuthNotice(
+          lang === 'ar'
+            ? 'لم يتم تأكيد البريد الإلكتروني بعد. يرجى الضغط على رابط التفعيل المرسل إلى بريدك (وتحقق من Spam/Junk) ثم المحاولة مرة أخرى.'
+            : 'Die E-Mail wurde noch nicht bestätigt. Bitte zuerst den Link in Ihrem Postfach öffnen (auch Spam/Junk prüfen).'
+        );
+      }
     } catch (err) {
       setAuthError(formatAuthErrorMessage(err, lang));
     } finally {
@@ -829,21 +887,66 @@ export function AdminDashboard({
     if (!isOwner || supSubmitting) return;
     setSupStatus(null);
 
-    setSupSubmitting(true);
-    try {
-      await addSupervisor({
-        email: supEmail,
-        displayName: supName,
-      });
-      setSupEmail('');
-      setSupName('');
+    if (supPassword.length < 6) {
       setSupStatus({
         text:
           lang === 'ar'
-            ? 'تمت إضافة المشرف بنجاح! يمكنه الآن تسجيل الدخول بهذا الإيميل لفتح اللانشر.'
-            : 'Moderator erfolgreich hinzugefügt! Er kann sich nun mit dieser E-Mail anmelden.',
-        isError: false,
+            ? 'يرجى تحديد كلمة مرور أو رقم سري من 6 خانات على الأقل للمشرف.'
+            : 'Bitte ein Passwort mit mindestens 6 Zeichen festlegen.',
+        isError: true,
       });
+      return;
+    }
+
+    const cleanEmail = supEmail.trim().toLowerCase();
+    setSupSubmitting(true);
+    try {
+      await addSupervisor({
+        email: cleanEmail,
+        displayName: supName,
+      });
+      try {
+        const result = await provisionSupervisorAuthAccount(cleanEmail, supPassword);
+        setSupEmail('');
+        setSupName('');
+        setSupPassword('');
+        if (result === 'created') {
+          setSupStatus({
+            text:
+              lang === 'ar'
+                ? 'تمت إضافة المشرف وإنشاء حساب دخوله بالرقم السري الذي اخترته! أُرسل رابط تأكيد لمرة واحدة إلى بريده (Spam/Junk أيضاً)، وبعد الضغط عليه يدخل مباشرة بهذا الإيميل والرقم السري.'
+                : 'Moderator hinzugefügt & Zugangskonto erstellt! Ein Bestätigungslink wurde gesendet; danach kann er sich direkt mit dieser E-Mail und dem Passwort anmelden.',
+            isError: false,
+          });
+        } else if (result === 'created_no_email') {
+          setSupStatus({
+            text:
+              lang === 'ar'
+                ? 'تمت إضافة المشرف وإنشاء حساب دخوله بالرقم السري الذي اخترته. عند أول دخول له يمكنه الضغط على «إعادة إرسال رابط التفعيل» لتأكيد بريده.'
+                : 'Moderator hinzugefügt & Zugangskonto erstellt. Bei der ersten Anmeldung kann er den Bestätigungslink erneut anfordern.',
+            isError: false,
+          });
+        } else {
+          setSupStatus({
+            text:
+              lang === 'ar'
+                ? 'تمت إضافة المشرف وتفعيل صلاحيته، لكن هذا الإيميل مسجّل مسبقاً بكلمة مرور قديمة. إذا نسيها يمكنه استخدام «نسيت كلمة المرور؟» من شاشة الدخول.'
+                : 'Moderator hinzugefügt. Diese E-Mail hat bereits ein Konto mit bestehendem Passwort („Passwort vergessen?“ nutzen, falls nötig).',
+            isError: false,
+          });
+        }
+      } catch (authErr) {
+        const authCode = getAuthErrorCode(authErr);
+        setSupStatus({
+          text:
+            authCode === 'auth/operation-not-allowed'
+              ? lang === 'ar'
+                ? 'تم حفظ المشرف في القائمة، لكن تسجيل الدخول بالإيميل/كلمة المرور غير مفعّل بعد في Firebase Console (Authentication → Sign-in method → فعّل Email/Password ثم Save).'
+                : 'Moderator gespeichert, aber Email/Password ist in Firebase Console (Authentication → Sign-in method) noch nicht aktiviert.'
+              : formatAuthErrorMessage(authErr, lang),
+          isError: true,
+        });
+      }
     } catch (err) {
       const code = err instanceof Error ? err.message : '';
       setSupStatus({
@@ -863,6 +966,72 @@ export function AdminDashboard({
       });
     } finally {
       setSupSubmitting(false);
+    }
+  };
+
+  const handleProvisionExistingSupervisorPassword = async (sup: SupervisorRecord) => {
+    if (!isOwner || pwBusy) return;
+    if (pwDraft.length < 6) {
+      setPwStatusById((prev) => ({
+        ...prev,
+        [sup.id]: {
+          text:
+            lang === 'ar'
+              ? 'كلمة المرور / الرقم السري يجب أن يكون 6 خانات على الأقل.'
+              : 'Mindestens 6 Zeichen erforderlich.',
+          isError: true,
+        },
+      }));
+      return;
+    }
+    setPwBusy(true);
+    try {
+      const result = await provisionSupervisorAuthAccount(sup.email, pwDraft);
+      setPwDraft('');
+      setPwSupId(null);
+      setPwStatusById((prev) => ({
+        ...prev,
+        [sup.id]:
+          result === 'created'
+            ? {
+                text:
+                  lang === 'ar'
+                    ? 'تم إنشاء حساب الدخول بالرقم السري الذي اخترته وإرسال رابط التأكيد لمرة واحدة إلى بريد المشرف (تحقق من Spam/Junk).'
+                    : 'Zugangskonto erstellt & Bestätigungslink gesendet.',
+                isError: false,
+              }
+            : result === 'created_no_email'
+              ? {
+                  text:
+                    lang === 'ar'
+                      ? 'تم إنشاء حساب الدخول بالرقم السري الذي اخترته. يمكن للمشرف طلب رابط التفعيل عند أول دخول.'
+                      : 'Zugangskonto erstellt. Link kann beim ersten Login angefordert werden.',
+                  isError: false,
+                }
+              : {
+                  text:
+                    lang === 'ar'
+                      ? 'هذا الإيميل لديه حساب مسجّل مسبقاً بكلمة مروره الحالية. إذا نسيها يضغط «نسيت كلمة المرور؟» من شاشة الدخول.'
+                      : 'Diese E-Mail hat bereits ein bestehendes Konto („Passwort vergessen?“ nutzen, falls nötig).',
+                  isError: false,
+                },
+      }));
+    } catch (authErr) {
+      const authCode = getAuthErrorCode(authErr);
+      setPwStatusById((prev) => ({
+        ...prev,
+        [sup.id]: {
+          text:
+            authCode === 'auth/operation-not-allowed'
+              ? lang === 'ar'
+                ? 'فعّل Email/Password أولاً في Firebase Console (Authentication → Sign-in method → Save) ثم أعد المحاولة.'
+                : 'Bitte Email/Password in Firebase Console (Authentication → Sign-in method) aktivieren.'
+              : formatAuthErrorMessage(authErr, lang),
+          isError: true,
+        },
+      }));
+    } finally {
+      setPwBusy(false);
     }
   };
 
@@ -1026,8 +1195,10 @@ export function AdminDashboard({
     );
   }
 
-  // Gate 1: Require authenticated Owner or active Supervisor Google account
+  // Gate 1: Require authenticated & email-verified Owner or active Supervisor account
   if (!isStaffAuthorized) {
+    const isUnverifiedUser = Boolean(authState.user && !authState.user.emailVerified);
+
     return (
       <div className="min-h-screen bg-[#0B0D0F] text-[#F4F5F6] flex flex-col">
         {installGuideModal}
@@ -1064,7 +1235,7 @@ export function AdminDashboard({
         </header>
 
         <main className="flex-1 flex items-center justify-center p-3 sm:p-4">
-          <div className="max-w-md w-full bg-[#14171A] rounded-[16px] border border-[#262B31] shadow-[0_12px_32px_rgba(0,0,0,0.45)] p-5 sm:p-7 space-y-5">
+          <div className="max-w-md w-full bg-[#14171A] rounded-[16px] border border-[#262B31] shadow-[0_12px_32px_rgba(0,0,0,0.45)] p-5 sm:p-7 space-y-4">
             <div className="text-center space-y-2">
               <img
                 src="/pwa-192x192.png"
@@ -1072,90 +1243,176 @@ export function AdminDashboard({
                 className="w-16 h-16 mx-auto object-contain"
               />
               <h1 className="font-display text-[20px] font-extrabold text-[#F4F5F6]">
-                {lang === 'ar' ? 'لانشر إدارة Kairos Grill' : 'Kairos Grill Admin-Launcher'}
+                {isUnverifiedUser
+                  ? lang === 'ar'
+                    ? 'تأكيد البريد الإلكتروني مطلوب'
+                    : 'E-Mail-Bestätigung erforderlich'
+                  : lang === 'ar'
+                    ? 'لانشر إدارة Kairos Grill'
+                    : 'Kairos Grill Admin-Launcher'}
               </h1>
               <p className="text-[13px] text-[#A3ACB3] leading-relaxed">
-                {authState.user
+                {isUnverifiedUser
                   ? lang === 'ar'
-                    ? 'هذا الحساب غير مصرح له بإدارة الطلبات أو المشرفين. يرجى تسجيل الدخول بحساب الإدارة أو مشرف مضاف مسبقاً.'
-                    : 'Dieses Konto ist nicht für den Admin-Bereich freigeschaltet. Bitte mit einem autorisierten Admin- oder Moderatoren-Konto anmelden.'
-                  : lang === 'ar'
-                    ? 'سجّل الدخول بحساب الإدارة أو حساب مشرف معتمد لفتح شاشة استقبال الطلبات والطباعة.'
-                    : 'Melden Sie sich mit Ihrem autorisierten Admin- oder Moderatoren-Konto an, um den Bestell-Empfang zu öffnen.'}
+                    ? 'لحماية لوحة الإدارة، يجب تأكيد ملكية بريدك الإلكتروني أولاً. افتح رابط التفعيل المرسل إلى بريدك (وتحقق من مجلد Spam / Junk) ثم اضغط زر «تحققت من الإيميل».'
+                    : 'Zur Sicherheit muss Ihre E-Mail-Adresse zuerst bestätigt werden. Bitte öffnen Sie den Link in Ihrem Postfach (auch Spam/Junk prüfen) und tippen Sie dann auf „Bestätigung prüfen“.'
+                  : authState.user
+                    ? lang === 'ar'
+                      ? 'هذا الحساب غير مصرح له بإدارة الطلبات أو المشرفين. يرجى تسجيل الدخول بحساب الإدارة أو مشرف مضاف مسبقاً.'
+                      : 'Dieses Konto ist nicht für den Admin-Bereich freigeschaltet. Bitte mit einem autorisierten Admin- oder Moderatoren-Konto anmelden.'
+                    : lang === 'ar'
+                      ? 'سجّل الدخول بالبريد الإلكتروني وكلمة المرور (Yahoo / Gmail / غيره) أو بحساب Google.'
+                      : 'Melden Sie sich mit E-Mail und Passwort oder mit Ihrem Google-Konto an.'}
               </p>
             </div>
 
             {authState.user && (
-              <div className="p-3 rounded-[12px] bg-[#1C2024] border border-red-500/35 text-center space-y-1">
+              <div
+                className={`p-3 rounded-[12px] bg-[#1C2024] border text-center space-y-1 ${
+                  isUnverifiedUser ? 'border-[#FF8000]/45' : 'border-red-500/35'
+                }`}
+              >
                 <p className="text-[11px] text-[#A3ACB3]">
                   {lang === 'ar' ? 'الحساب المسجل حالياً:' : 'Aktuelles Konto:'}
                 </p>
-                <p className="text-[13px] font-bold text-red-400 break-all" dir="ltr">
+                <p
+                  className={`text-[13px] font-bold break-all ${
+                    isUnverifiedUser ? 'text-[#FF8000]' : 'text-red-400'
+                  }`}
+                  dir="ltr"
+                >
                   {authState.user.email}
                 </p>
               </div>
             )}
 
-            {authError && (
-              <p className="text-[12px] font-bold text-red-400 text-center">{authError}</p>
+            {authNotice && (
+              <div className="p-3 rounded-[12px] bg-[#22C55E]/15 border border-[#22C55E]/35 text-[12px] font-semibold text-[#4ADE80] leading-relaxed text-center">
+                {authNotice}
+              </div>
             )}
 
-            <div className="space-y-2.5">
-              {authState.user ? (
-                <>
-                  <button
-                    type="button"
-                    disabled={authBusy}
-                    onClick={handleSwitchGoogleAccount}
-                    className="w-full h-12 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[14px] flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <LogIn className="w-4 h-4" />
-                    <span>
-                      {authBusy
-                        ? lang === 'ar'
-                          ? 'جاري التحويل...'
-                          : 'Wird gewechselt...'
-                        : lang === 'ar'
-                          ? 'تبديل إلى حساب الإدارة (Google)'
-                          : 'Mit anderem Google-Konto anmelden'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void signOutAccount()}
-                    className="w-full h-11 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[13px] font-bold transition-colors"
-                  >
-                    {lang === 'ar' ? 'تسجيل الخروج' : 'Abmelden'}
-                  </button>
-                </>
-              ) : (
+            {authError && (
+              <div className="p-3 rounded-[12px] bg-red-500/15 border border-red-500/35 text-[12px] font-semibold text-red-300 leading-relaxed text-center">
+                {authError}
+              </div>
+            )}
+
+            {isUnverifiedUser ? (
+              <div className="space-y-2.5">
                 <button
                   type="button"
                   disabled={authBusy}
-                  onClick={handleGoogleAdminLogin}
-                  className="w-full h-12 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[14px] flex items-center justify-center gap-2 shadow-[0_8px_20px_rgba(255,128,0,0.28)] transition-colors"
+                  onClick={() => void handleCheckEmailVerified()}
+                  className="w-full h-12 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[14px] flex items-center justify-center gap-2 transition-colors"
+                >
+                  <RefreshCw className={`w-4 h-4 ${authBusy ? 'animate-spin' : ''}`} />
+                  <span>
+                    {lang === 'ar'
+                      ? 'تحققت من الإيميل — فتح اللوحة'
+                      : 'Bestätigung prüfen & öffnen'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={() => void handleSendVerificationEmail()}
+                  className="w-full h-11 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] disabled:opacity-60 border border-[#262B31] text-[#F4F5F6] text-[13px] font-bold flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Mail className="w-4 h-4 text-[#FF8000]" />
+                  <span>
+                    {lang === 'ar'
+                      ? 'إعادة إرسال رابط التفعيل'
+                      : 'Bestätigungslink erneut senden'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={() => {
+                    setAuthError(null);
+                    setAuthNotice(null);
+                    void signOutAccount();
+                  }}
+                  className="w-full h-11 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#A3ACB3] hover:text-[#F4F5F6] text-[13px] font-bold transition-colors"
+                >
+                  {lang === 'ar' ? 'تسجيل الخروج / تغيير الحساب' : 'Abmelden / Konto wechseln'}
+                </button>
+              </div>
+            ) : authState.user ? (
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={handleSwitchGoogleAccount}
+                  className="w-full h-12 rounded-[12px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white font-display font-bold text-[14px] flex items-center justify-center gap-2 transition-colors"
                 >
                   <LogIn className="w-4 h-4" />
                   <span>
                     {authBusy
                       ? lang === 'ar'
-                        ? 'جاري تسجيل الدخول...'
-                        : 'Anmeldung läuft...'
+                        ? 'جاري التحويل...'
+                        : 'Wird gewechselt...'
                       : lang === 'ar'
-                        ? 'تسجيل الدخول بحساب Google'
-                        : 'Mit Google anmelden'}
+                        ? 'تبديل إلى حساب الإدارة (Google)'
+                        : 'Mit anderem Google-Konto anmelden'}
                   </span>
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError(null);
+                    setAuthNotice(null);
+                    void signOutAccount();
+                  }}
+                  className="w-full h-11 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#F4F5F6] text-[13px] font-bold transition-colors"
+                >
+                  {lang === 'ar'
+                    ? 'تسجيل الخروج (للدخول بإيميل وكلمة مرور أخرى)'
+                    : 'Abmelden (anderes Konto nutzen)'}
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <EmailPasswordAuthForm
+                  lang={lang}
+                  busy={authBusy}
+                  setBusy={setAuthBusy}
+                  onError={setAuthError}
+                  onNotice={setAuthNotice}
+                />
 
-              <button
-                type="button"
-                onClick={onExitAdmin}
-                className="w-full h-11 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#A3ACB3] hover:text-[#F4F5F6] text-[13px] font-bold transition-colors"
-              >
-                {lang === 'ar' ? 'العودة لصفحة المنيو' : 'Zurück zur Speisekarte'}
-              </button>
-            </div>
+                <div className="flex items-center gap-3">
+                  <span className="flex-1 h-px bg-[#262B31]" />
+                  <span className="text-[11px] font-bold text-[#A3ACB3]">
+                    {lang === 'ar' ? 'أو' : 'oder'}
+                  </span>
+                  <span className="flex-1 h-px bg-[#262B31]" />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={handleGoogleAdminLogin}
+                  className="w-full h-11 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] disabled:opacity-60 border border-[#262B31] text-[#F4F5F6] font-display font-bold text-[13px] flex items-center justify-center gap-2 transition-colors"
+                >
+                  <LogIn className="w-4 h-4 text-[#FF8000]" />
+                  <span>
+                    {lang === 'ar'
+                      ? 'المتابعة بحساب Google'
+                      : 'Mit Google fortfahren'}
+                  </span>
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={onExitAdmin}
+              className="w-full h-11 rounded-[12px] bg-[#1C2024] hover:bg-[#23282D] border border-[#262B31] text-[#A3ACB3] hover:text-[#F4F5F6] text-[13px] font-bold transition-colors"
+            >
+              {lang === 'ar' ? 'العودة لصفحة المنيو' : 'Zurück zur Speisekarte'}
+            </button>
           </div>
         </main>
       </div>
@@ -2268,27 +2525,31 @@ export function AdminDashboard({
                 </div>
                 <div>
                   <h2 className="font-display text-[16px] font-extrabold text-[#F4F5F6]">
-                    {lang === 'ar' ? 'إضافة مشرف جديد بالإيميل' : 'Neuen Moderator per E-Mail hinzufügen'}
+                    {lang === 'ar'
+                      ? 'إضافة مشرف وتحديد كلمة مروره'
+                      : 'Moderator hinzufügen & Passwort setzen'}
                   </h2>
                   <p className="text-[11.5px] text-[#A3ACB3]">
                     {lang === 'ar'
-                      ? 'عند تسجيل دخول المشرف بنفس هذا الإيميل يفتح له لانشر الطلبات تلقائياً.'
-                      : 'Meldet sich diese Person mit dieser E-Mail an, öffnet sich automatisch der Admin-Launcher.'}
+                      ? 'أدخل إيميل المشرف واختر له كلمة مرور أو رقماً سرياً (6 خانات على الأقل) ليدخل بهما مباشرة من هاتفه.'
+                      : 'E-Mail eingeben und direkt ein Passwort festlegen, mit dem sich der Moderator anmelden kann.'}
                   </p>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-[12px] font-bold text-[#F4F5F6] mb-1">
-                    {lang === 'ar' ? 'بريد Google للمشرف *' : 'Google E-Mail-Adresse *'}
+                    {lang === 'ar'
+                      ? 'البريد الإلكتروني للمشرف *'
+                      : 'E-Mail-Adresse *'}
                   </label>
                   <input
                     type="email"
                     required
                     value={supEmail}
                     onChange={(e) => setSupEmail(e.target.value)}
-                    placeholder="name@gmail.com"
+                    placeholder="name@yahoo.com"
                     dir="ltr"
                     className="w-full h-11 px-3.5 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
                   />
@@ -2306,11 +2567,39 @@ export function AdminDashboard({
                     className="w-full h-11 px-3.5 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
                   />
                 </div>
+                <div>
+                  <label className="block text-[12px] font-bold text-[#F4F5F6] mb-1">
+                    {lang === 'ar'
+                      ? 'كلمة مرور / رقم سري للدخول *'
+                      : 'Login-Passwort (mind. 6) *'}
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showSupPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={supPassword}
+                      onChange={(e) => setSupPassword(e.target.value)}
+                      placeholder="••••••"
+                      dir="ltr"
+                      className="w-full h-11 ps-3.5 pe-10 rounded-[12px] bg-[#1C2024] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSupPassword((prev) => !prev)}
+                      aria-label={showSupPassword ? 'Hide password' : 'Show password'}
+                      className="w-9 h-9 rounded-[8px] text-[#A3ACB3] hover:text-[#F4F5F6] flex items-center justify-center absolute top-1/2 -translate-y-1/2 end-1"
+                    >
+                      {showSupPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
               </div>
 
               {supStatus && (
                 <p
-                  className={`text-[12px] font-bold ${
+                  className={`text-[12px] font-bold leading-relaxed ${
                     supStatus.isError ? 'text-red-400' : 'text-[#4ADE80]'
                   }`}
                 >
@@ -2327,11 +2616,11 @@ export function AdminDashboard({
                 <span>
                   {supSubmitting
                     ? lang === 'ar'
-                      ? 'جاري الحفظ...'
-                      : 'Speichern...'
+                      ? 'جاري الإنشاء...'
+                      : 'Wird erstellt...'
                     : lang === 'ar'
-                      ? 'إضافة المشرف وتفعيل صلاحيته'
-                      : 'Moderator hinzufügen'}
+                      ? 'إضافة المشرف وتفعيل دخوله'
+                      : 'Moderator & Passwort anlegen'}
                 </span>
               </button>
             </form>
@@ -2383,7 +2672,89 @@ export function AdminDashboard({
                         </span>
                       </div>
 
+                      {pwSupId === sup.id && (
+                        <div className="p-3 rounded-[12px] bg-[#1C2024] border border-[#FF8000]/40 space-y-2.5">
+                          <p className="text-[11.5px] font-bold text-[#F4F5F6]">
+                            {lang === 'ar'
+                              ? `إنشاء كلمة مرور / رقم سري لدخول (${sup.email}):`
+                              : `Login-Passwort für ${sup.email} anlegen:`}
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <div className="relative flex-1">
+                              <input
+                                type={showPwDraft ? 'text' : 'password'}
+                                minLength={6}
+                                autoComplete="new-password"
+                                value={pwDraft}
+                                onChange={(e) => setPwDraft(e.target.value)}
+                                placeholder="••••••"
+                                dir="ltr"
+                                className="w-full h-10 ps-3 pe-9 rounded-[10px] bg-[#0B0D0F] border border-[#262B31] text-[13px] text-[#F4F5F6] placeholder:text-[#A3ACB3]/60 focus:outline-none focus:border-[#FF8000]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowPwDraft((prev) => !prev)}
+                                aria-label={showPwDraft ? 'Hide password' : 'Show password'}
+                                className="w-8 h-8 text-[#A3ACB3] hover:text-[#F4F5F6] flex items-center justify-center absolute top-1/2 -translate-y-1/2 end-1"
+                              >
+                                {showPwDraft ? (
+                                  <EyeOff className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Eye className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={pwBusy}
+                              onClick={() => void handleProvisionExistingSupervisorPassword(sup)}
+                              className="h-10 px-3.5 rounded-[10px] bg-[#FF8000] hover:bg-[#E67300] disabled:opacity-60 text-white text-[12px] font-bold whitespace-nowrap"
+                            >
+                              {pwBusy
+                                ? lang === 'ar'
+                                  ? 'جاري...'
+                                  : '...'
+                                : lang === 'ar'
+                                  ? 'حفظ وإنشاء'
+                                  : 'Anlegen'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPwSupId(null);
+                                setPwDraft('');
+                              }}
+                              className="h-10 px-2.5 rounded-[10px] bg-[#0B0D0F] border border-[#262B31] text-[12px] text-[#A3ACB3]"
+                            >
+                              {lang === 'ar' ? 'إلغاء' : 'Abbruch'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {pwStatusById[sup.id] && (
+                        <p
+                          className={`text-[11.5px] font-bold leading-relaxed ${
+                            pwStatusById[sup.id].isError ? 'text-red-400' : 'text-[#4ADE80]'
+                          }`}
+                        >
+                          {pwStatusById[sup.id].text}
+                        </p>
+                      )}
+
                       <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#262B31]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPwSupId((prev) => (prev === sup.id ? null : sup.id));
+                            setPwDraft('');
+                          }}
+                          className="h-10 px-3 rounded-[10px] bg-[#FF8000]/15 hover:bg-[#FF8000]/25 border border-[#FF8000]/35 text-[12px] font-bold text-[#FF8000] inline-flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" />
+                          <span>{lang === 'ar' ? 'تعيين كلمة مرور' : 'Passwort anlegen'}</span>
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => void toggleSupervisorActive(sup, !sup.active)}
